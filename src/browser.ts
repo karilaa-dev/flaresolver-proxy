@@ -641,12 +641,14 @@ async function waitForReplacement(
 ) {
   if (!initial) return false;
   const deadline = Date.now() + config.browserWaitTimeoutMs;
-  while (Date.now() < deadline) {
+  for (;;) {
+    // Check before sleeping: a fast replacement (or BROWSER_WAIT_TIMEOUT=0) must not be missed.
     const current = await documents.current();
     if (current && current !== initial) return true;
-    await step(page.waitForTimeout(100));
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return false;
+    await step(page.waitForTimeout(Math.min(100, remaining)));
   }
-  return false;
 }
 
 /**
