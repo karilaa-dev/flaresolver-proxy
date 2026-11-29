@@ -107,14 +107,17 @@ export function proxySettings(url: string, username?: string, password?: string,
 export const MAX_DEADLINE_MS = 2 ** 31 - 1; // setTimeout's limit (~24.8 days).
 
 export function loadConfig(env: Env = process.env) {
+  // Non-fatal notes, logged once at startup (the logger depends on this config).
+  const warnings: string[] = [];
   const captchaSolver = env.CAPTCHA_SOLVER?.trim().toLowerCase();
   if (captchaSolver && captchaSolver !== "none") {
-    throw new Error("CAPTCHA_SOLVER is not supported: this service never solves CAPTCHAs or challenges. Unset it.");
+    warnings.push(
+      `CAPTCHA_SOLVER=${JSON.stringify(env.CAPTCHA_SOLVER?.trim())} is accepted for compatibility, but FlareSolverr v3.5.2 has no working external captcha solvers. ` +
+      "Turnstile is solved only when a request sets 'tabs_till_verify'.",
+    );
   }
   const proxyUrl = env.PROXY_URL || undefined;
   const host = env.HOST || "127.0.0.1";
-  // Non-fatal notes, logged once at startup (the logger depends on this config).
-  const warnings: string[] = [];
   const locale = normalizeLocale(env.LANG);
   if (env.LANG?.trim() && !locale && !/^(C|POSIX)([.@]|$)/.test(env.LANG.trim())) {
     warnings.push(`LANG=${JSON.stringify(env.LANG)} is not a recognizable locale; Chrome's default language is used.`);
@@ -122,9 +125,6 @@ export function loadConfig(env: Env = process.env) {
   const timezoneId = normalizeTimezone(env.TZ);
   if (env.TZ?.trim() && !timezoneId) {
     warnings.push(`TZ=${JSON.stringify(env.TZ)} is not a valid IANA time zone (e.g. Europe/London); Chrome's default time zone is used.`);
-  }
-  if (env.BROWSER_WAIT_TIMEOUT?.trim()) {
-    warnings.push("BROWSER_WAIT_TIMEOUT has no effect: upstream uses it only while waiting for challenges, which this service never does.");
   }
   if (env.HEADLESS?.trim() && env.HEADLESS.trim().toLowerCase() !== "true") {
     warnings.push("HEADLESS has no effect: Chrome is launched and owned by Karakeep, not by this service.");
@@ -144,6 +144,8 @@ export function loadConfig(env: Env = process.env) {
       ? proxySettings(proxyUrl, env.PROXY_USERNAME || undefined, env.PROXY_PASSWORD || undefined, "PROXY_URL")
       : undefined,
     disableMedia: flag(env, "DISABLE_MEDIA"),
+    /** Upstream's per-attempt challenge wait, in milliseconds (BROWSER_WAIT_TIMEOUT is in seconds). */
+    browserWaitTimeoutMs: Math.min(int(env, "BROWSER_WAIT_TIMEOUT", 1, 0) * 1000, MAX_DEADLINE_MS),
     logLevel: (env.LOG_LEVEL || "info").toLowerCase(),
     logHtml: flag(env, "LOG_HTML"),
     prometheusEnabled: flag(env, "PROMETHEUS_ENABLED"),

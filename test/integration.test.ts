@@ -135,6 +135,107 @@ describe.skipIf(!enabled)("integration", () => {
               <script>var s = document.createElement('script'); s.src = '/cdn-cgi/challenge-platform/scripts/jsd/main.js';</script>
               Please verify you are human. Cloudflare challenge. Access denied.</body></html>`,
               { status: 403, headers: { "content-type": "text/html", ...cf } });
+          case "/turnstile":
+            // A Turnstile widget whose token appears after the configured number of Tab presses and Space.
+            return html(`<form><input name="cf-turnstile-response" type="hidden" value=""></form>
+              <p id="turnstile">tabs_till_verify fixture</p>
+              <script>
+                let tabs = 0;
+                document.addEventListener("keydown", event => {
+                  if (event.key === "Tab") tabs++;
+                  if (event.code === "Space" || event.key === " ") {
+                    if (tabs >= 2) document.querySelector("input[name='cf-turnstile-response']").value = "token-" + tabs;
+                  }
+                });
+              </script>`);
+          case "/turnstile-button":
+            // The secondary upstream path: a visible "Verify you are human" input button.
+            return html(`<form><input name="cf-turnstile-response" type="hidden" value=""></form>
+              <input type="button" value="Verify you are human"
+                onclick="document.querySelector('input[name=cf-turnstile-response]').value = 'token-button'">`);
+          case "/turnstile-multi":
+            // Two widgets on one page: the first input stays empty, the solved widget is the second.
+            return html(`<form><input name="cf-turnstile-response" type="hidden" value="">
+              <input id="second" name="cf-turnstile-response" type="hidden" value=""></form>
+              <script>
+                document.addEventListener("keydown", event => {
+                  if (event.code === "Space" || event.key === " ")
+                    document.getElementById("second").value = "token-second";
+                });
+              </script>`);
+          case "/turnstile-challenge":
+            // Turnstile inside a Cloudflare challenge page: its token clears the challenge markers.
+            return new Response(`<!DOCTYPE html><html><head><title>Just a moment...</title>
+              <script>(function(){window._cf_chl_opt = {cType: 'managed'};
+              var s = document.createElement('script'); s.src = '/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1?ray=8f';
+              document.head.appendChild(s);}());</script></head><body>
+              <form><input name="cf-turnstile-response" type="hidden" value=""></form>
+              <div id="challenge-error-text">Enable JavaScript and cookies to continue</div>
+              <script>
+                document.addEventListener("keydown", event => {
+                  if (event.code !== "Space" && event.key !== " ") return;
+                  const input = document.querySelector("input[name='cf-turnstile-response']");
+                  if (!input.value) { input.value = "token-challenge"; return; }
+                  document.title = "solved";
+                  document.getElementById("challenge-error-text")?.remove();
+                  document.querySelectorAll("script").forEach(s => s.remove());
+                });
+              </script></body></html>`,
+              { status: 403, headers: { "content-type": "text/html", "cf-mitigated": "challenge", ...cf } });
+          case "/turnstile-challenge-inline":
+            // The first widget click both fills the token and clears the challenge markers in place.
+            return new Response(`<!DOCTYPE html><html><head><title>Just a moment...</title>
+              <script>(function(){window._cf_chl_opt = {cType: 'managed'};
+              var s = document.createElement('script'); s.src = '/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1?ray=8f';
+              document.head.appendChild(s);}());</script></head><body>
+              <form><input name="cf-turnstile-response" type="hidden" value=""></form>
+              <div id="challenge-error-text">Enable JavaScript and cookies to continue</div>
+              <script>
+                document.addEventListener("keydown", event => {
+                  if (event.code !== "Space" && event.key !== " ") return;
+                  document.querySelector("input[name='cf-turnstile-response']").value = "token-inline";
+                  document.title = "solved";
+                  document.getElementById("challenge-error-text")?.remove();
+                  document.querySelectorAll("script").forEach(s => s.remove());
+                });
+              </script></body></html>`,
+              { status: 403, headers: { "content-type": "text/html", "cf-mitigated": "challenge", ...cf } });
+          case "/turnstile-navigate":
+            // The widget submits the form as soon as verification succeeds.
+            return html(`<input name="cf-turnstile-response" type="hidden" value="">
+              <script>
+                document.addEventListener("keydown", event => {
+                  if (event.code === "Space" || event.key === " ") location.href = "/page";
+                });
+              </script>`);
+          case "/challenge-self-clears": {
+            // A challenge whose markers disappear without interaction during BROWSER_WAIT_TIMEOUT.
+            return new Response(`<!DOCTYPE html><html><head><title>Just a moment...</title>
+              <script>(function(){window._cf_chl_opt = {cType: 'managed'};
+              var s = document.createElement('script'); s.src = '/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1?ray=8f';
+              document.head.appendChild(s);}());</script></head><body>
+              <div id="challenge-error-text">Enable JavaScript and cookies to continue</div>
+              <script>
+                setTimeout(() => {
+                  document.title = "cleared by itself";
+                  document.getElementById("challenge-error-text")?.remove();
+                  document.querySelectorAll("script").forEach(s => s.remove());
+                }, 250);
+              </script></body></html>`,
+              { status: 403, headers: { "content-type": "text/html", ...cf } });
+          }
+          case "/cf-header-only":
+            // A cf-mitigated response with no challenge DOM markers (e.g. stripped by a proxy).
+            return html("header-only challenge", { status: 403, headers: { ...cf, "cf-mitigated": "challenge" } });
+          case "/challenge-to-header-only":
+            // The challenge document navigates to a fresh markerless cf-mitigated response.
+            return new Response(`<!DOCTYPE html><html><head><title>Just a moment...</title>
+              <script>(function(){window._cf_chl_opt = {cType: 'managed'};
+              var s = document.createElement('script'); s.src = '/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1?ray=8f';
+              document.head.appendChild(s);
+              setTimeout(() => location.href = "/cf-header-only", 250);}());</script></head><body>
+              <div id="challenge-error-text">Enable JavaScript and cookies to continue</div></body></html>`,
+              { status: 403, headers: { "content-type": "text/html", "cf-mitigated": "challenge", ...cf } });
           case "/ddos-guard":
             return new Response(`<!DOCTYPE html><html><head><title>DDoS-Guard</title></head><body>
               <script src="/.well-known/ddos-guard/check?context=free_splash"></script>Checking your browser</body></html>`,
@@ -236,7 +337,7 @@ describe.skipIf(!enabled)("integration", () => {
     expect(body.solution.response).toContain("Just a moment...");
   });
 
-  const verification = "Error: Site requires verification (Cloudflare challenge, cf-mitigated: challenge); this service does not solve challenges.";
+  const verification = "Error: Site requires verification (Cloudflare challenge, cf-mitigated: challenge); this adapter does not solve this challenge automatically.";
   const expectVerificationError = ({ http, body }: { http: number; body: any }) => {
     expect(http).toBe(500);
     expect(body.status).toBe("error");
@@ -488,6 +589,101 @@ describe.skipIf(!enabled)("integration", () => {
     expect(body.solution.response).toContain("origin=null");
   });
 
+  describe("Turnstile CAPTCHA solving (tabs_till_verify)", () => {
+    test("keyboard path returns the token from the response input", async () => {
+      const { http, body } = await v1({
+        cmd: "request.get", url: `${base}/turnstile`, tabs_till_verify: 2, maxTimeout: 30000,
+      });
+      expect(http).toBe(200);
+      expect(body.status).toBe("ok");
+      expect(body.solution.turnstile_token).toBe("token-2");
+      expect(body.solution.response).toContain("tabs_till_verify fixture");
+    }, 40000);
+
+    test("clicks the 'Verify you are human' button when it is present", async () => {
+      const { http, body } = await v1({
+        cmd: "request.get", url: `${base}/turnstile-button`, tabs_till_verify: 1, maxTimeout: 30000,
+      });
+      expect(http).toBe(200);
+      expect(body.solution.turnstile_token).toBe("token-button");
+    }, 40000);
+
+    test("without tabs_till_verify the widget is not touched and the token stays null", async () => {
+      const { body } = await v1({ cmd: "request.get", url: `${base}/turnstile` });
+      expect(body.solution.turnstile_token).toBeNull();
+    });
+
+    test("request.post ignores tabs_till_verify, as upstream", async () => {
+      const { body } = await v1({
+        cmd: "request.post", url: `${base}/turnstile`, postData: "a=1", tabs_till_verify: 2, maxTimeout: 30000,
+      });
+      expect(body.solution.turnstile_token).toBeNull();
+    }, 40000);
+
+    test("watching every widget returns the token of the one that was solved", async () => {
+      const { http, body } = await v1({
+        cmd: "request.get", url: `${base}/turnstile-multi`, tabs_till_verify: 0, maxTimeout: 30000,
+      });
+      expect(http).toBe(200);
+      expect(body.solution.turnstile_token).toBe("token-second");
+    }, 40000);
+
+    test("a navigation triggered by the widget still captures the destination", async () => {
+      const { http, body } = await v1({
+        cmd: "request.get", url: `${base}/turnstile-navigate`, tabs_till_verify: 0, maxTimeout: 30000,
+      });
+      expect(http).toBe(200);
+      expect(body.solution.url).toBe(`${base}/page`);
+      expect(body.solution.turnstile_token).toBeNull();
+      expect(body.solution.response).toContain('id="cookie"');
+    }, 40000);
+
+    test("a detected Cloudflare challenge is waited out and reported as solved", async () => {
+      const { http, body } = await v1({
+        cmd: "request.get", url: `${base}/turnstile-challenge`, tabs_till_verify: 1, maxTimeout: 45000,
+      });
+      expect(http).toBe(200);
+      expect(body.message).toBe("Challenge solved!");
+      expect(body.solution.challengeSolved).toBeUndefined();
+      expect(body.solution.turnstile_token).toBe("token-challenge");
+      expect(body.solution.headers["cf-mitigated"]).toBe("challenge");
+      expect(body.solution.response).toContain("<title>solved</title>");
+      expect(body.solution.response).not.toContain("challenge-error-text");
+    }, 60000);
+
+    test("a reload into a fresh markerless cf-mitigated response is still an error", async () => {
+      const { http, body } = await v1({
+        cmd: "request.get", url: `${base}/challenge-to-header-only`, tabs_till_verify: 1, maxTimeout: 30000,
+      });
+      expect(http).toBe(500);
+      expect(body.message).toContain("Site requires verification (Cloudflare challenge, cf-mitigated: challenge)");
+      expect(body.solution).toBeUndefined();
+    }, 40000);
+
+    test("a widget that clears the challenge in place still returns the token", async () => {
+      const { http, body } = await v1({
+        cmd: "request.get", url: `${base}/turnstile-challenge-inline`, tabs_till_verify: 1, maxTimeout: 30000,
+      });
+      expect(http).toBe(200);
+      expect(body.message).toBe("Challenge solved!");
+      expect(body.solution.turnstile_token).toBe("token-inline");
+      expect(body.solution.headers["cf-mitigated"]).toBe("challenge");
+      expect(body.solution.response).toContain("<title>solved</title>");
+    }, 40000);
+
+    test("a challenge that clears during the wait is not clicked", async () => {
+      const started = Date.now();
+      const { http, body } = await v1({
+        cmd: "request.get", url: `${base}/challenge-self-clears`, tabs_till_verify: 1, maxTimeout: 30000,
+      });
+      expect(http).toBe(200);
+      expect(body.message).toBe("Challenge solved!");
+      expect(body.solution.response).toContain("cleared by itself");
+      // The click path pauses 8 seconds; polling must return as soon as the markers disappear.
+      expect(Date.now() - started).toBeLessThan(5000);
+    }, 40000);
+  });
+
   test("disableMedia blocks media and survives a deadline with routes pending", async () => {
     const ok = await v1({ cmd: "request.get", url: `${base}/media`, disableMedia: true, maxTimeout: 5000 });
     expect(ok.body.status).toBe("ok");
@@ -641,7 +837,7 @@ describe.skipIf(!enabled)("integration", () => {
       for (const session of [undefined, `cfpage-${crypto.randomUUID()}`]) {
         const { http, body } = await v1({ cmd: "request.get", url: `${base}/cf-page`, ...(session && { session }) });
         expect(http).toBe(500);
-        expect(body.message).toBe("Error: Site requires verification (Cloudflare challenge page, HTTP 403); this service does not solve challenges.");
+        expect(body.message).toBe("Error: Site requires verification (Cloudflare challenge page, HTTP 403); this adapter does not solve this challenge automatically.");
         expect(body.solution).toBeUndefined();
         if (session) {
           // The challenge is not left running in the session tab.
@@ -662,7 +858,7 @@ describe.skipIf(!enabled)("integration", () => {
 
     test("a DDoS-Guard check page is a verification error", async () => {
       const { body } = await v1({ cmd: "request.get", url: `${base}/ddos-guard` });
-      expect(body.message).toBe("Error: Site requires verification (DDoS-Guard check page, HTTP 403); this service does not solve challenges.");
+      expect(body.message).toBe("Error: Site requires verification (DDoS-Guard check page, HTTP 403); this adapter does not solve this challenge automatically.");
     });
 
     test("embedded widgets, incidental words and generic errors are returned as received", async () => {
@@ -785,7 +981,7 @@ describe.skipIf(!enabled)("integration", () => {
       expect((await v1({ cmd: "request.get", url: `${base}/cf-denied` })).body.message)
         .toBe("Error: Error solving the challenge. Cloudflare has blocked this request. Probably your IP is banned for this site, check in your web browser.");
       expect((await v1({ cmd: "request.get", url: `${base}/cf-challenge` })).body.message)
-        .toBe("Error: Error solving the challenge. Site requires verification (Cloudflare challenge, cf-mitigated: challenge); this service does not solve challenges.");
+        .toBe("Error: Error solving the challenge. Site requires verification (Cloudflare challenge, cf-mitigated: challenge); this adapter does not solve this challenge automatically.");
       expect((await v1({ cmd: "request.get", url: "file:///x" })).body.message).not.toContain("solving");
     }));
 

@@ -5,7 +5,7 @@ import { config, MAX_DEADLINE_MS, type ProxySettings } from "./config";
 import {
   AccessDenied, chromedriverPageSource, classifyBlock, collectSignals, contextEmulation, isCloudflareChallenge,
   seleniumCookie, upstreamBlockedUrls, upstreamFormPage, VerificationRequired,
-  type CdpCookie, type SeleniumCookieInput,
+  type Block, type CdpCookie, type SeleniumCookieInput,
 } from "./compat";
 import { log } from "./log";
 
@@ -253,6 +253,8 @@ export interface Navigation {
   returnScreenshot: boolean;
   disableMedia: boolean;
   waitInSeconds: number;
+  /** Upstream's tabs_till_verify: solve an embedded Turnstile widget before capture (GET only). */
+  tabsTillVerify?: number;
   /** Mirror FlareSolverr v3.5.2's response and request semantics. */
   strict?: boolean;
 }
@@ -369,16 +371,203 @@ async function addSeleniumCookies(cdp: CDPSession, url: string, cookies: Seleniu
   }
 }
 
-/** Identify a committed verification or denial page from headers and the main document; never interact. */
-async function inspect(page: Page, response: Response, headers: Record<string, string>, step: Step) {
-  if (isCloudflareChallenge(headers["cf-mitigated"])) throw new VerificationRequired();
+/* ---------- Turnstile CAPTCHA solving (upstream tabs_till_verify) ---------- */
+
+const turnstileSelector = "input[name='cf-turnstile-response']";
+const verifyButtonSelector = "input[type='button'][value='Verify you are human']";
+
+/** A transient error while the page replaces its document, e.g. a challenge reloading itself. */
+const isNavigationRace = (error: unknown) =>
+  error instanceof Error && /Execution context was destroyed|Cannot find context|Frame was detached|frame got detached/i.test(error.message);
+
+/** Current values of every response input, read atomically. Pages may embed more than one widget. */
+async function turnstileValues(page: Page, step: Step) {
+  return step(page.evaluate(
+    selector => Array.from(document.querySelectorAll<HTMLInputElement>(selector), element => element.value),
+    turnstileSelector,
+  ));
+}
+
+/** Upstream's focus helper, used when a click attempt did not produce a token. */
+async function resetFocus(page: Page, step: Step) {
+  await step(page.evaluate(() => {
+    document.getElementById("__focus_helper")?.remove();
+    const element = document.createElement("button");
+    element.id = "__focus_helper";
+    element.style.position = "fixed";
+    element.style.top = "0";
+    element.style.left = "0";
+    element.style.opacity = "0.01";
+    element.style.pointerEvents = "none";
+    document.body.prepend(element);
+    element.focus();
+  }));
+}
+
+/** Upstream's click_verify: pause, Tab to the widget, press Space, then click the verify button. */
+async function clickVerify(page: Page, tabs: number, step: Step, signal: AbortSignal) {
+  try {
+    await step(page.waitForTimeout(5000));
+    for (let i = 0; i < tabs; i++) {
+      await step(page.keyboard.press("Tab"));
+      await step(page.waitForTimeout(100));
+    }
+    await step(page.waitForTimeout(1000));
+    await step(page.keyboard.press("Space"));
+    log.debug(`Cloudflare verify checkbox clicked after ${tabs} tabs.`);
+  } catch (error) {
+    signal.throwIfAborted();
+    log.debug(`Cloudflare verify checkbox not found on the page: ${(error as Error).message.split("\n")[0]}`);
+  }
+
+  try {
+    const button = page.locator(verifyButtonSelector).first();
+    if (await step(button.isVisible())) {
+      await step(button.click({ position: { x: 5, y: 7 }, timeout: 1000 }));
+      log.debug("The Cloudflare 'Verify you are human' button found and clicked.");
+    }
+  } catch {
+    signal.throwIfAborted();
+    log.debug("The Cloudflare 'Verify you are human' button not found on the page.");
+  }
+  await step(page.waitForTimeout(2000));
+}
+
+/**
+ * Upstream's _resolve_turnstile_captcha/_get_turnstile_token: only a document that carries the
+ * response input is solved, and only a token that differs from the pre-click value is accepted.
+ * Retries until the request deadline, as upstream's func_timeout does. Upstream watches the first
+ * input only; a page can embed several widgets (e.g. one invisible, one interactive), so every
+ * input is checked and the first newly filled one wins.
+ */
+async function solveTurnstile(page: Page, tabs: number, step: Step, signal: AbortSignal) {
+  let initial: string[];
+  try {
+    initial = await turnstileValues(page, step);
+  } catch (error) {
+    if (signal.aborted || !isNavigationRace(error)) throw error;
+    return null;
+  }
+  if (initial.length === 0) {
+    log.debug("Turnstile challenge not found.");
+    return null;
+  }
+  log.info(`Turnstile challenge detected. Selector found: ${turnstileSelector}`);
+  const seen = new Set(initial.filter(Boolean));
+  for (;;) {
+    await clickVerify(page, tabs, step, signal);
+    let tokens: string[];
+    try {
+      tokens = await turnstileValues(page, step);
+    } catch (error) {
+      if (signal.aborted || !isNavigationRace(error)) throw error;
+      tokens = [];
+    }
+    const token = tokens.find(value => value !== "" && !seen.has(value));
+    if (token) {
+      log.info(`Turnstile token: ${token}`);
+      return token;
+    }
+    if (tokens.length === 0) {
+      // The click navigated or removed the widget; capture the page it settled on without a token.
+      log.debug("Turnstile widget disappeared after verification; continuing.");
+      return null;
+    }
+    log.debug("Failed to extract the Turnstile token; retrying.");
+    try {
+      await resetFocus(page, step);
+      await step(page.waitForTimeout(1000));
+    } catch (error) {
+      if (signal.aborted || !isNavigationRace(error)) throw error;
+      log.debug("Turnstile page navigated while resetting focus; continuing without a token.");
+      return null;
+    }
+  }
+}
+
+/** Identify a committed verification or denial page from headers and the main document. */
+async function detectBlock(
+  page: Page, response: Response, headers: Record<string, string>, step: Step, mitigatedHeader = true,
+): Promise<Block | undefined> {
+  if (mitigatedHeader && isCloudflareChallenge(headers["cf-mitigated"])) {
+    return { kind: "verification", vendor: "Cloudflare", evidence: "Cloudflare challenge, cf-mitigated: challenge" };
+  }
   if (!("cf-ray" in headers) && !/cloudflare|ddos-guard/i.test(headers.server ?? "")) return;
   const signals = await step(page.mainFrame().evaluate(collectSignals));
-  const block = classifyBlock(response.status(), headers, signals);
+  return classifyBlock(response.status(), headers, signals);
+}
+
+/** Never interact with a page outside the requested Turnstile flow. */
+async function inspect(
+  page: Page, response: Response, headers: Record<string, string>, step: Step, mitigatedHeader = true,
+) {
+  const block = await detectBlock(page, response, headers, step, mitigatedHeader);
   if (!block) return;
   log.info(`Detected ${block.evidence} on ${new URL(response.url()).host}.`);
   if (block.kind === "denial") throw new AccessDenied(block);
   throw new VerificationRequired(block.evidence);
+}
+
+/** A challenge page's document can briefly vanish while it reloads itself; read across that gap. */
+async function readBlock(page: Page, documents: Awaited<ReturnType<typeof trackDocuments>>, step: Step) {
+  for (;;) {
+    // A reloading challenge commits its response before its markers are parsed; wait for the DOM.
+    await step(page.waitForLoadState("domcontentloaded"));
+    const response = await documents.current();
+    if (response) {
+      const headers = await step(response.allHeaders());
+      try {
+        return { response, block: await detectBlock(page, response, headers, step, false) };
+      } catch (error) {
+        if (!isNavigationRace(error)) throw error;
+      }
+    }
+    await step(page.waitForTimeout(100));
+  }
+}
+
+/** A challenge already on the page before the widget interaction; its response carries the markers. */
+async function challengeBeforeSolve(
+  page: Page, documents: Awaited<ReturnType<typeof trackDocuments>>, step: Step,
+) {
+  const { response, block } = await readBlock(page, documents, step);
+  if (block?.kind === "denial") throw new AccessDenied(block);
+  return block ? response : undefined;
+}
+
+/**
+ * Upstream waits up to BROWSER_WAIT_TIMEOUT for the challenge's titles and selectors to disappear,
+ * and clicks verify only when that wait times out. Poll the document the same way. Runs only when
+ * the request asked for Turnstile solving; the challenge loop presses Tab once, as upstream does.
+ * A challenge seen before the widget interaction is passed in so clearing it in place counts.
+ */
+async function waitForChallenge(
+  page: Page, documents: Awaited<ReturnType<typeof trackDocuments>>, step: Step, signal: AbortSignal,
+  initialChallenge?: Response,
+) {
+  let challengedOn = initialChallenge;
+  let announced = initialChallenge !== undefined;
+  for (;;) {
+    const { response, block } = await readBlock(page, documents, step);
+    if (!block) return { solved: challengedOn !== undefined, challengedOn };
+    if (block.kind === "denial") throw new AccessDenied(block);
+    if (!announced) {
+      announced = true;
+      log.info(`Detected ${block.evidence} on ${new URL(response.url()).host}; waiting for it to clear.`);
+    }
+    challengedOn = response;
+    const deadline = Date.now() + config.browserWaitTimeoutMs;
+    for (;;) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await step(page.waitForTimeout(Math.min(500, remaining)));
+      const next = await readBlock(page, documents, step);
+      if (!next.block) return { solved: true, challengedOn };
+      if (next.block.kind === "denial") throw new AccessDenied(next.block);
+      challengedOn = next.response;
+    }
+    await clickVerify(page, 1, step, signal);
+  }
 }
 
 /**
@@ -408,27 +597,52 @@ export async function navigate(context: BrowserContext, req: Navigation, signal:
     const open = () => (req.postData === undefined
       ? load(page, req.url, step)
       : submit(page, req.url, req.postData, strict, step));
+    // Upstream's tabs_till_verify applies to GET only; POST ignores it.
+    const solveCaptcha = req.tabsTillVerify !== undefined && req.postData === undefined;
+    let turnstileToken: string | null = null;
+    let initialChallenge: Response | undefined;
     if (strict) {
       // Upstream navigates, sets cookies for the page it landed on (after redirects), then loads again.
       await open();
+      // Upstream solves the CAPTCHA before installing input cookies and reloading.
+      if (solveCaptcha) {
+        initialChallenge = await challengeBeforeSolve(page, documents, step);
+        turnstileToken = await solveTurnstile(page, req.tabsTillVerify!, step, signal);
+      }
       if (req.seleniumCookies?.length) {
         await addSeleniumCookies(cdp, page.url(), req.seleniumCookies, step);
         await open();
+        initialChallenge = undefined; // the reload replaced the document the widget was solved on
       }
     } else {
       if (req.cookies.length) await step(context.addCookies(req.cookies));
       await open();
+      if (solveCaptcha) {
+        initialChallenge = await challengeBeforeSolve(page, documents, step);
+        turnstileToken = await solveTurnstile(page, req.tabsTillVerify!, step, signal);
+      }
+    }
+    // Settle any navigation the page itself started (e.g. meta refresh) without solving anything.
+    await step(page.waitForLoadState("load"));
+    // Upstream waits for a detected challenge to clear before waiting or capturing anything.
+    let challengeSolved = false;
+    let challengedResponse: Response | undefined;
+    if (solveCaptcha) {
+      const watch = await waitForChallenge(page, documents, step, signal, initialChallenge);
+      challengeSolved = watch.solved;
+      challengedResponse = watch.challengedOn;
     }
     if (!req.returnOnlyCookies && req.waitInSeconds) {
       await step(page.waitForTimeout(Math.min(req.waitInSeconds * 1000, MAX_DEADLINE_MS)));
     }
-    // Settle any navigation the page itself started (e.g. meta refresh) without solving anything.
+    // The challenge or the wait may have let the page navigate; report the document it settled on.
     await step(page.waitForLoadState("load"));
     const url = page.url();
     const response = await documents.current();
     if (!response) throw new Error("Chrome returned no document response.");
     const headers = await step(response.allHeaders());
-    await inspect(page, response, headers, step);
+    // A cf-mitigated header on the response whose own markers we watched clear is solved.
+    await inspect(page, response, headers, step, !(challengeSolved && challengedResponse === response));
 
     const cookies = strict
       ? (await step(cdp.send("Network.getCookies", { urls: [url] }))).cookies
@@ -457,7 +671,8 @@ export async function navigate(context: BrowserContext, req: Navigation, signal:
       cookies,
       userAgent,
       ...(screenshot !== undefined && { screenshot }),
-      turnstile_token: null, // Upstream field; never set because this service does not solve Turnstile.
+      turnstile_token: turnstileToken,
+      ...(challengeSolved && { challengeSolved }),
     };
   } finally {
     documents?.stop();

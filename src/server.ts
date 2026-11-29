@@ -114,12 +114,13 @@ async function execute(c: Command, signal: AbortSignal | undefined) {
       const solution = await withDeadline(c.timeoutMs, signal, s => load(c, s)).catch(error => {
         throw strict ? upstreamFailure(error) : error;
       });
+      const { challengeSolved, ...result } = solution;
       return {
-        // Nothing is solved. Known verification and access-denial pages are errors from navigate(); any
-        // other page, including generic error pages, is returned as Chrome rendered it. Strict mode uses
-        // upstream's message for "no challenge seen", which is exactly what happened.
-        message: strict ? "Challenge not detected!" : "Page rendered by Chrome.",
-        solution,
+        // Nothing is solved unless the request asked for Turnstile with tabs_till_verify. Known
+        // verification and access-denial pages are errors from navigate(); any other page,
+        // including generic error pages, is returned as Chrome rendered it.
+        message: challengeSolved ? "Challenge solved!" : strict ? "Challenge not detected!" : "Page rendered by Chrome.",
+        solution: result,
       };
     }
   }
@@ -214,7 +215,7 @@ export async function handle(req: Request, server?: Server<unknown>) {
     adapter: {
       name: adapterName,
       version: adapterVersion,
-      compatibility: `Partial FlareSolverr ${compatVersion} /v1 API${strictCompat() ? " (strict compatibility)" : ""}. Pages are rendered by Chrome as received; Cloudflare and DDoS-Guard verification pages and Cloudflare block pages are reported as errors and never solved.`,
+      compatibility: `Partial FlareSolverr ${compatVersion} /v1 API${strictCompat() ? " (strict compatibility)" : ""}. Pages are rendered by Chrome as received. Turnstile CAPTCHAs are solved only when a request sets 'tabs_till_verify'; Cloudflare and DDoS-Guard verification pages and Cloudflare block pages are otherwise reported as errors.`,
     },
   });
 }
