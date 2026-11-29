@@ -109,8 +109,8 @@ export async function probeChrome(probe: (signal: AbortSignal) => Promise<{ user
     log.info(`Chrome ${info.product ? `(${info.product}) ` : ""}at ${redactUrl(config.chromeEndpoint)}; User-Agent: ${info.userAgent}`);
     if (/HeadlessChrome/i.test(info.userAgent)) {
       log.warn(
-        "Chrome is running headless. Cloudflare and similar anti-bot challenges often refuse headless browsers; " +
-        "use a headful Chrome under a virtual display (as upstream FlareSolverr does) for those sites.",
+        "Chrome is running headless. Adapter-owned contexts replace HeadlessChrome with Chrome in their user agent; " +
+        "Karakeep's own tabs are unchanged. Challenges can still depend on the browser, network or source IP.",
       );
     }
     return true;

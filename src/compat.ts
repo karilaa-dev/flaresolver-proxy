@@ -9,11 +9,17 @@ import { config } from "./config";
 /** FLARESOLVERR_STRICT_COMPAT: mirror upstream's response shape and request semantics. Off by default. */
 export const strictCompat = () => config.strictCompat === true;
 
-/** Locale (LANG) and time zone (TZ) for contexts this adapter creates, never Karakeep's default context. */
-export const contextEmulation = () => ({
-  ...(config.locale && { locale: config.locale }),
-  ...(config.timezoneId && { timezoneId: config.timezoneId }),
-});
+/** Locale, time zone and a non-headless UA for adapter-owned contexts, never Karakeep's default context. */
+export const contextEmulation = (browserUserAgent?: string) => {
+  // Cloudflare refuses some challenges solely for the HeadlessChrome token. Keep every other part
+  // of Chrome's own UA, and leave headful/custom UAs untouched (no emulation override at all).
+  const userAgent = browserUserAgent?.replace("HeadlessChrome/", "Chrome/");
+  return {
+    ...(userAgent && userAgent !== browserUserAgent && { userAgent }),
+    ...(config.locale && { locale: config.locale }),
+    ...(config.timezoneId && { timezoneId: config.timezoneId }),
+  };
+};
 
 /* ---------- upstream request.post form ---------- */
 

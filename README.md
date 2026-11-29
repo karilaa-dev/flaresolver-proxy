@@ -62,10 +62,11 @@ Use a stable HTTP endpoint you control for `TEST_URL`. A navigation or connectio
 failure stops startup before the API begins listening. With `TEST_URL` unset, the
 API can start while Chrome is offline. Use `/ready` to check the connection.
 
-Karakeep controls Chrome's launch mode. Configure `HEADLESS` on the Chrome container.
-`BROWSER_WAIT_TIMEOUT` applies to challenge waits for every request; `tabs_till_verify`
-only adds embedded Turnstile token extraction. Ordinary requests use `maxTimeout` and
-`waitInSeconds`.
+Karakeep controls Chrome's launch mode; `HEADLESS` on this adapter has no effect. In
+adapter-owned contexts only, a `HeadlessChrome` user agent is normalized to `Chrome`;
+Karakeep's own tabs and browser process are unchanged. `BROWSER_WAIT_TIMEOUT` applies to
+challenge waits for every request; `tabs_till_verify` only adds embedded Turnstile token
+extraction. Ordinary requests use `maxTimeout` and `waitInSeconds`.
 
 ### Exposure
 
@@ -378,8 +379,10 @@ on FlareSolverr v3.5.2's Selenium behavior. The choice applies to all callers.
 
 Both modes restrict navigation targets to HTTP(S), apply the configured session
 and concurrency limits, and include queueing in the request deadline. Chrome's
-launch flags, TLS settings and user agent belong to Karakeep. Verification errors
-take precedence over successful-response formatting. `turnstile_token` is `null`
+launch flags and TLS settings belong to Karakeep. Adapter-owned contexts normalize
+only the `HeadlessChrome` token in Chrome's user agent; the browser's own tabs keep
+its original user agent. Verification errors take precedence over successful-response
+formatting. `turnstile_token` is `null`
 unless the request sets `tabs_till_verify` and the solver obtains one. For Turnstile,
 the only deliberate difference from upstream is that every `cf-turnstile-response`
 input is watched, not just the first.
@@ -407,13 +410,19 @@ input is watched, not just the first.
 
 ### Headless Chrome
 
-Cloudflare's interactive challenges often refuse plain headless Chrome. Karakeep's
-`karakeep-chrome` reports a `HeadlessChrome` user agent, and RuTracker's login page
-stays on "Performing security verification" there even after the adapter clicks; the
-same page clears in a headful Chrome under Xvfb. The adapter only connects to an
-existing CDP endpoint and cannot change the launch mode or user agent, so point
-`CHROME_ENDPOINT` at a headful Chrome under a virtual display for those sites. A
-`HeadlessChrome` user agent logs a warning at startup.
+Karakeep's `karakeep-chrome` runs with `--headless=new` and reports a `HeadlessChrome`
+user agent. For each adapter-owned context, the adapter reads Chrome's own user agent
+and replaces only `HeadlessChrome/` with `Chrome/`. This applies to both the HTTP
+`User-Agent` header and `navigator.userAgent`; it does not modify Karakeep's default
+context, existing tabs or launch flags. `GET /` still reports the browser's original
+user agent, and a headless browser logs an informational warning at startup.
+
+With that normalization, the real RuTracker login page cleared its Cloudflare challenge
+and returned the login form in a test using Karakeep's Chrome 158 headless flags. No
+separate FlareSolverr or Xvfb container is required for that browser configuration.
+Challenge decisions can still depend on Chrome version, network and source IP, so a
+headful Chrome under a virtual display remains a fallback if another site refuses
+headless Chrome.
 
 ## Tests
 
