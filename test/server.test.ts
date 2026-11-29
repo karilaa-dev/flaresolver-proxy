@@ -146,7 +146,7 @@ describe("passive identification", () => {
   });
 
   test("errors name the vendor and distinguish denial from verification", () => {
-    expect(new VerificationRequired().message).toBe("Site requires verification (Cloudflare challenge, cf-mitigated: challenge); this adapter does not solve this challenge automatically.");
+    expect(new VerificationRequired().message).toBe("Site requires verification (Cloudflare challenge, cf-mitigated: challenge); this adapter could not clear the challenge.");
     const denial = new AccessDenied({ kind: "denial", vendor: "Cloudflare", evidence: "Cloudflare block page, HTTP 403" });
     expect(denial.message).toBe("Access denied by Cloudflare (Cloudflare block page, HTTP 403); this is a block, not a verification challenge.");
   });

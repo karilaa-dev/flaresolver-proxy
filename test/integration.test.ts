@@ -337,7 +337,7 @@ describe.skipIf(!enabled)("integration", () => {
     expect(body.solution.response).toContain("Just a moment...");
   });
 
-  const verification = "Error: Site requires verification (Cloudflare challenge, cf-mitigated: challenge); this adapter does not solve this challenge automatically.";
+  const verification = "Error: Site requires verification (Cloudflare challenge, cf-mitigated: challenge); this adapter could not clear the challenge.";
   const expectVerificationError = ({ http, body }: { http: number; body: any }) => {
     expect(http).toBe(500);
     expect(body.status).toBe("error");
@@ -833,14 +833,18 @@ describe.skipIf(!enabled)("integration", () => {
   });
 
   describe("passive verification and denial identification", () => {
-    test("a Cloudflare challenge page without cf-mitigated is a verification error", async () => {
+    test("a Cloudflare challenge page without cf-mitigated is waited out", async () => {
       for (const session of [undefined, `cfpage-${crypto.randomUUID()}`]) {
-        const { http, body } = await v1({ cmd: "request.get", url: `${base}/cf-page`, ...(session && { session }) });
+        const { http, body } = await v1({
+          cmd: "request.get", url: `${base}/cf-page`, maxTimeout: 2500, ...(session && { session }),
+        });
         expect(http).toBe(500);
-        expect(body.message).toBe("Error: Site requires verification (Cloudflare challenge page, HTTP 403); this adapter does not solve this challenge automatically.");
+        expect(body.message).toBe("Error: Timeout after 2.5 seconds.");
         expect(body.solution).toBeUndefined();
         if (session) {
-          // The challenge is not left running in the session tab.
+          // The challenge is not left running in the session tab. The response can return
+          // before the aborted navigation finishes its cleanup, so give it a moment.
+          await Bun.sleep(500);
           expect((await pageTargets()).some(t => t.url === `${base}/cf-page`)).toBe(false);
           expect((await v1({ cmd: "request.get", session, url: `${base}/page` })).body.status).toBe("ok");
           await v1({ cmd: "sessions.destroy", session });
@@ -856,10 +860,32 @@ describe.skipIf(!enabled)("integration", () => {
       }
     });
 
-    test("a DDoS-Guard check page is a verification error", async () => {
-      const { body } = await v1({ cmd: "request.get", url: `${base}/ddos-guard` });
-      expect(body.message).toBe("Error: Site requires verification (DDoS-Guard check page, HTTP 403); this adapter does not solve this challenge automatically.");
+    test("a DDoS-Guard check page is waited out", async () => {
+      const { body } = await v1({ cmd: "request.get", url: `${base}/ddos-guard`, maxTimeout: 2500 });
+      expect(body.message).toBe("Error: Timeout after 2.5 seconds.");
     });
+
+    test("an ordinary GET waits out a challenge without tabs_till_verify", async () => {
+      const { http, body } = await v1({ cmd: "request.get", url: `${base}/challenge-self-clears`, maxTimeout: 30000 });
+      expect(http).toBe(200);
+      expect(body.message).toBe("Challenge solved!");
+      expect(body.solution.response).toContain("cleared by itself");
+    });
+
+    test("an ordinary POST waits out a challenge without tabs_till_verify", async () => {
+      const { http, body } = await v1({
+        cmd: "request.post", url: `${base}/challenge-self-clears`, postData: "a=1", maxTimeout: 30000,
+      });
+      expect(http).toBe(200);
+      expect(body.message).toBe("Challenge solved!");
+    });
+
+    test("an ordinary GET clicks through a challenge without returning a token", async () => {
+      const { http, body } = await v1({ cmd: "request.get", url: `${base}/turnstile-challenge-inline`, maxTimeout: 30000 });
+      expect(http).toBe(200);
+      expect(body.message).toBe("Challenge solved!");
+      expect(body.solution.turnstile_token).toBeNull();
+    }, 40000);
 
     test("embedded widgets, incidental words and generic errors are returned as received", async () => {
       for (const [path, status] of [["/turnstile-widget", 403], ["/cf-522", 522], ["/ddos-guard-word", 200], ["/blocked", 403]] as const) {
@@ -981,7 +1007,7 @@ describe.skipIf(!enabled)("integration", () => {
       expect((await v1({ cmd: "request.get", url: `${base}/cf-denied` })).body.message)
         .toBe("Error: Error solving the challenge. Cloudflare has blocked this request. Probably your IP is banned for this site, check in your web browser.");
       expect((await v1({ cmd: "request.get", url: `${base}/cf-challenge` })).body.message)
-        .toBe("Error: Error solving the challenge. Site requires verification (Cloudflare challenge, cf-mitigated: challenge); this adapter does not solve this challenge automatically.");
+        .toBe("Error: Error solving the challenge. Site requires verification (Cloudflare challenge, cf-mitigated: challenge); this adapter could not clear the challenge.");
       expect((await v1({ cmd: "request.get", url: "file:///x" })).body.message).not.toContain("solving");
     }));
 

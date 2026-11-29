@@ -183,10 +183,10 @@ export function classifyBlock(status: number, headers: Record<string, string>, s
   return undefined;
 }
 
-/** Raised when the committed document is still a verification page after any requested Turnstile flow. */
+/** Raised when a verification page remains after the adapter waited and clicked, or has no challenge DOM. */
 export class VerificationRequired extends Error {
   constructor(evidence = "Cloudflare challenge, cf-mitigated: challenge") {
-    super(`Site requires verification (${evidence}); this adapter does not solve this challenge automatically.`);
+    super(`Site requires verification (${evidence}); this adapter could not clear the challenge.`);
   }
 }
 

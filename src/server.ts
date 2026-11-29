@@ -215,7 +215,7 @@ export async function handle(req: Request, server?: Server<unknown>) {
     adapter: {
       name: adapterName,
       version: adapterVersion,
-      compatibility: `Partial FlareSolverr ${compatVersion} /v1 API${strictCompat() ? " (strict compatibility)" : ""}. Pages are rendered by Chrome as received. Turnstile CAPTCHAs are solved only when a request sets 'tabs_till_verify'; Cloudflare and DDoS-Guard verification pages and Cloudflare block pages are otherwise reported as errors.`,
+      compatibility: `Partial FlareSolverr ${compatVersion} /v1 API${strictCompat() ? " (strict compatibility)" : ""}. Pages are rendered by Chrome as received. Cloudflare and DDoS-Guard verification challenges are waited out for every request like FlareSolverr v3.5.2; embedded Turnstile tokens are returned when a request sets 'tabs_till_verify'. Cloudflare block pages are reported as errors.`,
     },
   });
 }

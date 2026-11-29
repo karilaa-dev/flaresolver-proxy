@@ -2,10 +2,11 @@
 
 A Bun service that exposes the five FlareSolverr v3.5.2 `/v1` commands using an
 existing Chrome DevTools endpoint, such as the one provided by Karakeep. Applications
-can fetch rendered pages, submit forms, take screenshots, solve an embedded Cloudflare
-Turnstile CAPTCHA when a request sets `tabs_till_verify`, and keep a tab open across
-requests in a named session. The adapter reports other verification and access-denial
-pages as errors. It performs ordinary browser navigation.
+can fetch rendered pages, submit forms, take screenshots, wait out Cloudflare and
+DDoS-Guard verification challenges, return an embedded Cloudflare Turnstile token when
+a request sets `tabs_till_verify`, and keep a tab open across requests in a named
+session. Access-denial pages are reported as errors. It performs ordinary browser
+navigation.
 
 The default response includes the site's HTTP status and headers. For clients that
 depend on Selenium's exact response fields and request behavior, set
@@ -54,16 +55,17 @@ bun run start            # listens on 127.0.0.1:8191
 | `PROMETHEUS_ENABLED` | `false`                     | Upstream setting. Start the [Prometheus exporter](#prometheus-exporter). |
 | `PROMETHEUS_PORT`    | `8192`                      | Upstream setting. Exporter port. |
 | `PROMETHEUS_HOST`    | `HOST`                      | Not upstream (which binds `0.0.0.0`). Exporter bind address. |
-| `CAPTCHA_SOLVER`     | none                        | Accepted for compatibility. FlareSolverr v3.5.2 ships no working external solver adapters, so this is a no-op; Turnstile is solved only when a request sets `tabs_till_verify`. |
-| `BROWSER_WAIT_TIMEOUT` | `1`                       | Upstream setting. Seconds to wait for a detected challenge to clear during a `tabs_till_verify` request, before pressing the verification key again. |
+| `CAPTCHA_SOLVER`     | none                        | Accepted for compatibility. FlareSolverr v3.5.2 ships no working external solver adapters, so this is a no-op; embedded Turnstile tokens are returned only when a request sets `tabs_till_verify`. |
+| `BROWSER_WAIT_TIMEOUT` | `1`                       | Upstream setting. Seconds to poll a detected challenge before pressing the verification keys again. |
 
 Use a stable HTTP endpoint you control for `TEST_URL`. A navigation or connection
 failure stops startup before the API begins listening. With `TEST_URL` unset, the
 API can start while Chrome is offline. Use `/ready` to check the connection.
 
 Karakeep controls Chrome's launch mode. Configure `HEADLESS` on the Chrome container.
-`BROWSER_WAIT_TIMEOUT` applies to challenge waits during `tabs_till_verify`; ordinary
-adapter requests use `maxTimeout` and `waitInSeconds`.
+`BROWSER_WAIT_TIMEOUT` applies to challenge waits for every request; `tabs_till_verify`
+only adds embedded Turnstile token extraction. Ordinary requests use `maxTimeout` and
+`waitInSeconds`.
 
 ### Exposure
 
@@ -209,7 +211,7 @@ content type is treated as an empty command.
 | `returnScreenshot`    | boolean | Add `solution.screenshot` (a base64 PNG of the viewport). |
 | `disableMedia`        | boolean | Block images, media, fonts and stylesheets. Defaults to `DISABLE_MEDIA`. |
 | `waitInSeconds`       | number  | Extra wait after `load` before capturing the page. Skipped for `returnOnlyCookies`. |
-| `tabs_till_verify`    | number  | `request.get` only. Number of Tab presses needed to reach an embedded Turnstile checkbox. The solver presses Tab that many times, presses Space and clicks a visible "Verify you are human" button. The resulting token is returned as `solution.turnstile_token`. Ignored by `request.post`, as upstream. |
+| `tabs_till_verify`    | number  | `request.get` only. Number of Tab presses needed to reach an embedded Turnstile checkbox. The solver presses Tab that many times, presses Space and clicks a visible "Verify you are human" button. The resulting token is returned as `solution.turnstile_token`. Ignored by `request.post`, as upstream. Challenge waiting does not require this field. |
 
 Booleans also accept `"true"`/`"false"` and `0`/`1`. Requests on the same session run
 one at a time.
@@ -303,40 +305,41 @@ As upstream, they are accepted, logged as a warning and ignored.
 
 #### Verification and access-denial pages
 
-When the main-frame document that Chrome commits (after redirects, and after any
-`waitInSeconds` wait) was served with `cf-mitigated: challenge`, the request fails
-with or without a session and with `returnOnlyCookies`, unless a `tabs_till_verify`
-request watched that same response's challenge markers clear. A markerless
-`cf-mitigated: challenge` response, such as a stripped or static page, still fails:
+Cloudflare and DDoS-Guard verification challenges are handled like upstream
+FlareSolverr v3.5.2 for `request.get` and `request.post`, with or without a session and
+with `returnOnlyCookies`. Once the committed main-frame document shows a challenge, the
+adapter polls it for up to `BROWSER_WAIT_TIMEOUT`, presses Tab and Space (and clicks a
+visible "Verify you are human" button) when the challenge is still there, and repeats
+until it clears or the request deadline expires. A cleared challenge reports
+`"message": "Challenge solved!"`.
+
+A markerless `cf-mitigated: challenge` response, such as a stripped or static page,
+fails fast, and a challenge that never clears fails with the request deadline:
 
 ```json
 {
   "status": "error",
-  "message": "Error: Site requires verification (Cloudflare challenge, cf-mitigated: challenge); this adapter does not solve this challenge automatically.",
+  "message": "Error: Site requires verification (Cloudflare challenge, cf-mitigated: challenge); this adapter could not clear the challenge.",
   "startTimestamp": 1700000000000, "endTimestamp": 1700000000450, "version": "3.5.2"
 }
 ```
 
 The HTTP status is `500` with no `solution`. The adapter also checks the final
 document for recognizable Cloudflare verification and access-denial pages and
-DDoS-Guard verification pages. Other DDoS-Guard denials can be returned as ordinary
-HTTP responses. A normal page can contain a verification widget, and many sites use `403`
-or `429` for their own errors. Those alone do not trigger a verification error.
+DDoS-Guard verification pages. Cloudflare access-denial pages are errors; other
+DDoS-Guard denials can be returned as ordinary HTTP responses. A normal page can
+contain a verification widget, and many sites use `403` or `429` for their own errors.
+Those alone do not trigger a challenge.
 
-A `request.get` that sets `tabs_till_verify` opts into FlareSolverr v3.5.2's embedded
-Turnstile flow. When the final document contains `input[name="cf-turnstile-response"]`,
-the adapter presses Tab the requested number of times, presses Space, and clicks a
-visible "Verify you are human" button, retrying until a response input holds a token
-different from the one it held before the click. Every matching input is watched, so a
-page with several widgets (one invisible, one interactive) still yields the token of
-the widget that was solved; upstream reads only the first input. The token is returned
-as `solution.turnstile_token`.
-If a Cloudflare challenge is also detected, the adapter polls the page for up to
-`BROWSER_WAIT_TIMEOUT` and clicks verify only if the challenge is still there,
-retrying until the request deadline, then reports
-`"message": "Challenge solved!"` (counted as `solved` by the exporter). This is the only
-CAPTCHA flow the adapter performs. Other automatic challenge solving, and all
-`request.post` CAPTCHA solving, remain outside its feature set, as in upstream v3.5.2.
+A `request.get` that sets `tabs_till_verify` additionally extracts an embedded Turnstile
+token. When the document contains `input[name="cf-turnstile-response"]`, the adapter
+presses Tab the requested number of times, presses Space, and clicks a visible "Verify
+you are human" button, retrying until a response input holds a token different from the
+one it held before the click. Every matching input is watched, so a page with several
+widgets (one invisible, one interactive) still yields the token of the widget that was
+solved; upstream reads only the first input. The token is returned as
+`solution.turnstile_token`. Challenge waiting itself does not require this parameter,
+and `request.post` ignores it, as upstream.
 
 ### Prometheus exporter
 
@@ -402,6 +405,16 @@ input is watched, not just the first.
 - When a deadline passes or the HTTP client disconnects, the in-flight page is closed.
   The next request in that session opens a fresh tab with the session's existing cookies.
 
+### Headless Chrome
+
+Cloudflare's interactive challenges often refuse plain headless Chrome. Karakeep's
+`karakeep-chrome` reports a `HeadlessChrome` user agent, and RuTracker's login page
+stays on "Performing security verification" there even after the adapter clicks; the
+same page clears in a headful Chrome under Xvfb. The adapter only connects to an
+existing CDP endpoint and cannot change the launch mode or user agent, so point
+`CHROME_ENDPOINT` at a headful Chrome under a virtual display for those sites. A
+`HeadlessChrome` user agent logs a warning at startup.
+
 ## Tests
 
 ```sh
@@ -416,8 +429,9 @@ machine that Chrome can reach, on random ports: an HTTP site and two forward-pro
 stubs (one requiring Basic credentials) that answer for a fake host themselves, so a
 loaded page proves Chrome went through the proxy. It exercises redirects, 204s after
 load, cookies (paths, expiry), form POST, a 403 "challenge-looking" page and a 429
-returned as received, `cf-mitigated: challenge` errors (GET, POST, redirect, session,
-cookies only), Turnstile `tabs_till_verify` solving (keyboard and verify-button paths),
+returned as received, `cf-mitigated: challenge` errors for markerless responses (GET, POST,
+redirect, session, cookies only), challenge waiting for GET and POST (self-clearing and
+clicked), Turnstile `tabs_till_verify` solving (keyboard and verify-button paths),
 meta-refresh with `waitInSeconds`, screenshots, `disableMedia` with deadlines, a deadline longer
 than the HTTP server's idle timeout, sessions and TTL, per-request/session/`PROXY_URL`
 proxy precedence, CDP reconnects, and the check that Chrome's page targets are

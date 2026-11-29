@@ -598,14 +598,14 @@ export async function navigate(context: BrowserContext, req: Navigation, signal:
       ? load(page, req.url, step)
       : submit(page, req.url, req.postData, strict, step));
     // Upstream's tabs_till_verify applies to GET only; POST ignores it.
-    const solveCaptcha = req.tabsTillVerify !== undefined && req.postData === undefined;
+    const solveEmbeddedTurnstile = req.tabsTillVerify !== undefined && req.postData === undefined;
     let turnstileToken: string | null = null;
     let initialChallenge: Response | undefined;
     if (strict) {
       // Upstream navigates, sets cookies for the page it landed on (after redirects), then loads again.
       await open();
       // Upstream solves the CAPTCHA before installing input cookies and reloading.
-      if (solveCaptcha) {
+      if (solveEmbeddedTurnstile) {
         initialChallenge = await challengeBeforeSolve(page, documents, step);
         turnstileToken = await solveTurnstile(page, req.tabsTillVerify!, step, signal);
       }
@@ -617,21 +617,17 @@ export async function navigate(context: BrowserContext, req: Navigation, signal:
     } else {
       if (req.cookies.length) await step(context.addCookies(req.cookies));
       await open();
-      if (solveCaptcha) {
+      if (solveEmbeddedTurnstile) {
         initialChallenge = await challengeBeforeSolve(page, documents, step);
         turnstileToken = await solveTurnstile(page, req.tabsTillVerify!, step, signal);
       }
     }
     // Settle any navigation the page itself started (e.g. meta refresh) without solving anything.
     await step(page.waitForLoadState("load"));
-    // Upstream waits for a detected challenge to clear before waiting or capturing anything.
-    let challengeSolved = false;
-    let challengedResponse: Response | undefined;
-    if (solveCaptcha) {
-      const watch = await waitForChallenge(page, documents, step, signal, initialChallenge);
-      challengeSolved = watch.solved;
-      challengedResponse = watch.challengedOn;
-    }
+    // Upstream waits out a detected challenge for every request, GET and POST, before capturing.
+    const watch = await waitForChallenge(page, documents, step, signal, initialChallenge);
+    const challengeSolved = watch.solved;
+    const challengedResponse = watch.challengedOn;
     if (!req.returnOnlyCookies && req.waitInSeconds) {
       await step(page.waitForTimeout(Math.min(req.waitInSeconds * 1000, MAX_DEADLINE_MS)));
     }
