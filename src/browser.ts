@@ -408,32 +408,40 @@ async function resetFocus(page: Page, step: Step) {
 async function clickVerify(
   page: Page, tabs: number, step: Step, signal: AbortSignal, stillChallenged?: () => Promise<boolean>,
 ) {
+  const active = async () => !stillChallenged || await stillChallenged();
+
+  await step(page.waitForTimeout(5000));
+  if (!(await active())) {
+    log.debug("Challenge cleared before verification input; not pressing keys.");
+    return;
+  }
   try {
-    await step(page.waitForTimeout(5000));
-    if (stillChallenged && !(await stillChallenged())) {
-      log.debug("Challenge cleared before verification input; not pressing keys.");
-      return;
-    }
     for (let i = 0; i < tabs; i++) {
+      if (!(await active())) return;
       await step(page.keyboard.press("Tab"));
       await step(page.waitForTimeout(100));
     }
     await step(page.waitForTimeout(1000));
+    if (!(await active())) return;
     await step(page.keyboard.press("Space"));
     log.debug(`Cloudflare verify checkbox clicked after ${tabs} tabs.`);
   } catch (error) {
     signal.throwIfAborted();
+    if (error instanceof AccessDenied) throw error;
     log.debug(`Cloudflare verify checkbox not found on the page: ${(error as Error).message.split("\n")[0]}`);
+    return;
   }
 
+  if (!(await active())) return;
   try {
     const button = page.locator(verifyButtonSelector).first();
     if (await step(button.isVisible())) {
       await step(button.click({ position: { x: 5, y: 7 }, timeout: 1000 }));
       log.debug("The Cloudflare 'Verify you are human' button found and clicked.");
     }
-  } catch {
+  } catch (error) {
     signal.throwIfAborted();
+    if (error instanceof AccessDenied) throw error;
     log.debug("The Cloudflare 'Verify you are human' button not found on the page.");
   }
   await step(page.waitForTimeout(2000));
@@ -515,11 +523,9 @@ async function inspect(
 }
 
 /** A challenge page's document can briefly vanish while it reloads itself; read across that gap. */
-async function readBlock(
-  page: Page, documents: Awaited<ReturnType<typeof trackDocuments>>, step: Step, required = true,
-) {
-  // The first check must not consume the request deadline on a document with no HTTP response.
-  const deadline = required ? Infinity : Date.now() + 1000;
+async function readBlock(page: Page, documents: Awaited<ReturnType<typeof trackDocuments>>, step: Step) {
+  // Give a missing response one second. A non-HTTP document must fail, not consume the deadline.
+  const deadline = Date.now() + 1000;
   for (;;) {
     // A reloading challenge commits its response before its markers are parsed; wait for the DOM.
     await step(page.waitForLoadState("domcontentloaded"));
@@ -541,7 +547,7 @@ async function readBlock(
 async function challengeBeforeSolve(
   page: Page, documents: Awaited<ReturnType<typeof trackDocuments>>, step: Step,
 ) {
-  const state = await readBlock(page, documents, step, false);
+  const state = await readBlock(page, documents, step);
   if (state?.block?.kind === "denial") throw new AccessDenied(state.block);
   return state?.block ? state.response : undefined;
 }
@@ -558,43 +564,47 @@ async function waitForChallenge(
 ) {
   let challengedOn = initialChallenge;
   let announced = initialChallenge !== undefined;
-  const first = await readBlock(page, documents, step, false);
-  if (!first) return { solved: false, challengedOn: undefined };
-  for (let response = first.response, block = first.block; ;) {
-    if (!block) return { solved: challengedOn !== undefined, challengedOn };
-    if (block.kind === "denial") throw new AccessDenied(block);
+  const read = () => readBlock(page, documents, step);
+
+  let state = await read();
+  if (!state) return { solved: false, challengedOn: undefined };
+  for (;;) {
+    if (!state.block) return { solved: challengedOn !== undefined, challengedOn };
+    if (state.block.kind === "denial") throw new AccessDenied(state.block);
     if (!announced) {
       announced = true;
-      log.info(`Detected ${block.evidence} on ${new URL(response.url()).host}; waiting for it to clear.`);
+      log.info(`Detected ${state.block.evidence} on ${new URL(state.response.url()).host}; waiting for it to clear.`);
     }
-    challengedOn = response;
+    challengedOn = state.response;
+
+    // Upstream polls until the timeout; only a timeout leads to another click.
     const deadline = Date.now() + config.browserWaitTimeoutMs;
     let cleared = false;
-    for (;;) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) break;
-      await step(page.waitForTimeout(Math.min(500, remaining)));
-      const next = await readBlock(page, documents, step, true);
+    while (Date.now() < deadline) {
+      await step(page.waitForTimeout(Math.min(500, deadline - Date.now())));
+      const next = await read();
       if (!next) return { solved: true, challengedOn };
       if (!next.block) {
         cleared = true;
         break;
       }
       if (next.block.kind === "denial") throw new AccessDenied(next.block);
-      response = next.response;
-      challengedOn = response;
+      state = next;
+      challengedOn = next.response;
     }
     if (cleared) return { solved: true, challengedOn };
+
     await clickVerify(page, 1, step, signal, async () => {
-      const state = await readBlock(page, documents, step, true);
-      return state?.block !== undefined;
+      const next = await read();
+      if (next?.block?.kind === "denial") throw new AccessDenied(next.block);
+      return next?.block !== undefined;
     });
-    const next = await readBlock(page, documents, step, true);
+
+    const next = await read();
     if (!next) return { solved: true, challengedOn };
-    response = next.response;
-    block = next.block;
-    if (block) {
-      challengedOn = response;
+    state = next;
+    if (state.block) {
+      challengedOn = state.response;
       announced = true;
     }
   }
