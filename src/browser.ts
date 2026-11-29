@@ -441,7 +441,7 @@ async function clickVerify(
       // A trusted Playwright click bound to the checked document: a navigation detaches the
       // handle and the click throws instead of acting on the destination page.
       if (await active()) {
-        await step(handle.click({ force: true, noWaitAfter: true, position: { x: 5, y: 7 }, timeout: 1000 }));
+        await step(handle.click({ noWaitAfter: true, position: { x: 5, y: 7 }, timeout: 1000 }));
         log.debug("The Cloudflare 'Verify you are human' button found and clicked.");
       }
     } catch (error) {
@@ -545,22 +545,19 @@ async function readBlock(page: Page, documents: Awaited<ReturnType<typeof trackD
       continue;
     }
     missingSince = undefined;
-    let ready: DocumentReadyState;
-    try {
-      ready = await step(page.evaluate(() => document.readyState));
-    } catch (error) {
-      if (!isNavigationRace(error)) throw error;
-      continue;
+    const headers = await step(response.allHeaders());
+    if (!("cf-ray" in headers) && !/cloudflare|ddos-guard/i.test(headers.server ?? "")) {
+      return { response, block: undefined };
     }
-    if (ready === "loading") {
-      await step(page.waitForTimeout(100));
-      continue;
-    }
-    const current = await documents.current();
-    if (!current) continue;
-    const headers = await step(current.allHeaders());
     try {
-      return { response: current, block: await detectBlock(page, current, headers, step, false) };
+      const signals = await step(page.mainFrame().evaluate(collectSignals));
+      if (signals.readyState === "loading") {
+        await step(page.waitForTimeout(100));
+        continue;
+      }
+      const current = await documents.current();
+      if (!current || current !== response) continue;
+      return { response: current, block: classifyBlock(current.status(), headers, signals) };
     } catch (error) {
       if (!isNavigationRace(error)) throw error;
     }
@@ -642,14 +639,14 @@ async function waitForChallenge(
 async function waitForReplacement(
   page: Page, documents: Awaited<ReturnType<typeof trackDocuments>>, step: Step, initial: Response | undefined,
 ) {
-  if (!initial) return;
+  if (!initial) return false;
   const deadline = Date.now() + config.browserWaitTimeoutMs;
   while (Date.now() < deadline) {
     const current = await documents.current();
-    if (current && current !== initial) return;
-    if (page.url() !== initial.url()) return;
+    if (current && current !== initial) return true;
     await step(page.waitForTimeout(100));
   }
+  return false;
 }
 
 /**
@@ -707,10 +704,17 @@ export async function navigate(context: BrowserContext, req: Navigation, signal:
     // Settle any navigation the page itself started (e.g. meta refresh) without solving anything.
     await step(page.waitForLoadState("load"));
     // Upstream waits out a detected challenge for every request, GET and POST, before capturing.
-    const watch = await waitForChallenge(page, documents, step, signal, initialChallenge);
-    const challengeSolved = watch.solved;
-    const challengedResponse = watch.challengedOn;
-    if (challengeSolved) await waitForReplacement(page, documents, step, challengedResponse);
+    let challengeSolved = false;
+    let challengedResponse: Response | undefined;
+    let challenge = initialChallenge;
+    for (;;) {
+      const watch = await waitForChallenge(page, documents, step, signal, challenge);
+      if (!watch.solved) break;
+      challengeSolved = true;
+      challengedResponse = watch.challengedOn;
+      if (!(await waitForReplacement(page, documents, step, challengedResponse))) break;
+      challenge = undefined; // the replacement may itself be a challenge
+    }
     if (!req.returnOnlyCookies && req.waitInSeconds) {
       await step(page.waitForTimeout(Math.min(req.waitInSeconds * 1000, MAX_DEADLINE_MS)));
     }

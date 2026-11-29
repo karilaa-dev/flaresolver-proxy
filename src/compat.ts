@@ -122,6 +122,8 @@ export function chromedriverPageSource() {
 
 /** What the committed main-frame document shows; gathered without touching the page's behavior. */
 export interface PageSignals {
+  /** The document's readyState at the same instant the signals were read. */
+  readyState?: DocumentReadyState;
   title: string;
   /** An inline script assigning window._cf_chl_opt (Cloudflare's challenge page bootstrap). */
   cfChallengeOptions: boolean;
@@ -143,6 +145,7 @@ export function collectSignals(): PageSignals {
     e => e.getAttribute("src") ?? e.getAttribute("href") ?? "");
   const orchestrate = /\/cdn-cgi\/challenge-platform\/(?:h\/[a-z]\/)?orchestrate\//;
   return {
+    readyState: document.readyState,
     title: document.title,
     cfChallengeOptions: inline.some(t => /\bwindow\._cf_chl_opt\s*=/.test(t)),
     cfOrchestrate: refs.some(r => orchestrate.test(r)) || inline.some(t => orchestrate.test(t)),
