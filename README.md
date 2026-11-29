@@ -304,8 +304,10 @@ As upstream, they are accepted, logged as a warning and ignored.
 #### Verification and access-denial pages
 
 When the main-frame document that Chrome commits (after redirects, and after any
-`waitInSeconds` wait) was served with `cf-mitigated: challenge`, a request that does
-not set `tabs_till_verify` fails, with or without a session and with `returnOnlyCookies`:
+`waitInSeconds` wait) was served with `cf-mitigated: challenge`, the request fails
+with or without a session and with `returnOnlyCookies`, unless a `tabs_till_verify`
+request watched that same response's challenge markers clear. A markerless
+`cf-mitigated: challenge` response, such as a stripped or static page, still fails:
 
 ```json
 {
@@ -329,8 +331,9 @@ different from the one it held before the click. Every matching input is watched
 page with several widgets (one invisible, one interactive) still yields the token of
 the widget that was solved; upstream reads only the first input. The token is returned
 as `solution.turnstile_token`.
-If a Cloudflare challenge is also detected, the adapter waits for it to clear (up to the
-request deadline) using `BROWSER_WAIT_TIMEOUT` between attempts, and reports
+If a Cloudflare challenge is also detected, the adapter polls the page for up to
+`BROWSER_WAIT_TIMEOUT` and clicks verify only if the challenge is still there,
+retrying until the request deadline, then reports
 `"message": "Challenge solved!"` (counted as `solved` by the exporter). This is the only
 CAPTCHA flow the adapter performs. Other automatic challenge solving, and all
 `request.post` CAPTCHA solving, remain outside its feature set, as in upstream v3.5.2.

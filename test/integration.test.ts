@@ -181,7 +181,7 @@ describe.skipIf(!enabled)("integration", () => {
                   document.querySelectorAll("script").forEach(s => s.remove());
                 });
               </script></body></html>`,
-              { status: 403, headers: { "content-type": "text/html", ...cf } });
+              { status: 403, headers: { "content-type": "text/html", "cf-mitigated": "challenge", ...cf } });
           case "/turnstile-navigate":
             // The widget submits the form as soon as verification succeeds.
             return html(`<input name="cf-turnstile-response" type="hidden" value="">
@@ -206,6 +206,18 @@ describe.skipIf(!enabled)("integration", () => {
               </script></body></html>`,
               { status: 403, headers: { "content-type": "text/html", ...cf } });
           }
+          case "/cf-header-only":
+            // A cf-mitigated response with no challenge DOM markers (e.g. stripped by a proxy).
+            return html("header-only challenge", { status: 403, headers: { ...cf, "cf-mitigated": "challenge" } });
+          case "/challenge-to-header-only":
+            // The challenge document navigates to a fresh markerless cf-mitigated response.
+            return new Response(`<!DOCTYPE html><html><head><title>Just a moment...</title>
+              <script>(function(){window._cf_chl_opt = {cType: 'managed'};
+              var s = document.createElement('script'); s.src = '/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1?ray=8f';
+              document.head.appendChild(s);
+              setTimeout(() => location.href = "/cf-header-only", 250);}());</script></head><body>
+              <div id="challenge-error-text">Enable JavaScript and cookies to continue</div></body></html>`,
+              { status: 403, headers: { "content-type": "text/html", "cf-mitigated": "challenge", ...cf } });
           case "/ddos-guard":
             return new Response(`<!DOCTYPE html><html><head><title>DDoS-Guard</title></head><body>
               <script src="/.well-known/ddos-guard/check?context=free_splash"></script>Checking your browser</body></html>`,
@@ -616,9 +628,19 @@ describe.skipIf(!enabled)("integration", () => {
       expect(body.message).toBe("Challenge solved!");
       expect(body.solution.challengeSolved).toBeUndefined();
       expect(body.solution.turnstile_token).toBe("token-challenge");
+      expect(body.solution.headers["cf-mitigated"]).toBe("challenge");
       expect(body.solution.response).toContain("<title>solved</title>");
       expect(body.solution.response).not.toContain("challenge-error-text");
     }, 60000);
+
+    test("a reload into a fresh markerless cf-mitigated response is still an error", async () => {
+      const { http, body } = await v1({
+        cmd: "request.get", url: `${base}/challenge-to-header-only`, tabs_till_verify: 1, maxTimeout: 30000,
+      });
+      expect(http).toBe(500);
+      expect(body.message).toContain("Site requires verification (Cloudflare challenge, cf-mitigated: challenge)");
+      expect(body.solution).toBeUndefined();
+    }, 40000);
 
     test("a challenge that clears during the wait is not clicked", async () => {
       const started = Date.now();

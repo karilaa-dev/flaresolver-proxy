@@ -533,22 +533,25 @@ async function waitForChallenge(
   page: Page, documents: Awaited<ReturnType<typeof trackDocuments>>, step: Step, signal: AbortSignal,
 ) {
   let detected = false;
+  let challengedOn: Response | undefined;
   for (;;) {
     const { response, block } = await readBlock(page, documents, step);
-    if (!block) return { solved: detected, ...(detected && { clearedOn: response }) };
+    if (!block) return { solved: detected, challengedOn };
     if (block.kind === "denial") throw new AccessDenied(block);
     if (!detected) {
       detected = true;
       log.info(`Detected ${block.evidence} on ${new URL(response.url()).host}; waiting for it to clear.`);
     }
+    challengedOn = response;
     const deadline = Date.now() + config.browserWaitTimeoutMs;
     for (;;) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
       await step(page.waitForTimeout(Math.min(500, remaining)));
       const next = await readBlock(page, documents, step);
-      if (!next.block) return { solved: true, clearedOn: next.response };
+      if (!next.block) return { solved: true, challengedOn };
       if (next.block.kind === "denial") throw new AccessDenied(next.block);
+      challengedOn = next.response;
     }
     await clickVerify(page, 1, step, signal);
   }
@@ -610,12 +613,12 @@ export async function navigate(context: BrowserContext, req: Navigation, signal:
     if (solveCaptcha) {
       const watch = await waitForChallenge(page, documents, step, signal);
       challengeSolved = watch.solved;
-      challengedResponse = watch.clearedOn;
+      challengedResponse = watch.challengedOn;
     }
     if (!req.returnOnlyCookies && req.waitInSeconds) {
       await step(page.waitForTimeout(Math.min(req.waitInSeconds * 1000, MAX_DEADLINE_MS)));
     }
-    if (challengeSolved || req.waitInSeconds) {
+    if (solveCaptcha || req.waitInSeconds) {
       // The challenge or the wait may have let the page navigate; report the document it settled on.
       await step(page.waitForLoadState("load"));
       url = page.url();
@@ -623,7 +626,7 @@ export async function navigate(context: BrowserContext, req: Navigation, signal:
       if (!response) throw new Error("Chrome returned no document response.");
       headers = await step(response.allHeaders());
     }
-    // A cf-mitigated header on the response whose document markers we watched clear is solved.
+    // A cf-mitigated header on the response whose own markers we watched clear is solved.
     await inspect(page, response, headers, step, !(challengeSolved && challengedResponse === response));
 
     const cookies = strict
