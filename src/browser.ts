@@ -621,6 +621,7 @@ async function waitForChallenge(
     await clickVerify(page, 1, step, signal, async () => {
       const next = await read();
       if (next?.block?.kind === "denial") throw new AccessDenied(next.block);
+      if (next?.block) challengedOn = next.response;
       return next?.block !== undefined;
     });
 
