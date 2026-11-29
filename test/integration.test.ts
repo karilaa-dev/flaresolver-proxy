@@ -224,6 +224,21 @@ describe.skipIf(!enabled)("integration", () => {
               </script></body></html>`,
               { status: 403, headers: { "content-type": "text/html", ...cf } });
           }
+          case "/challenge-fades-during-pause":
+            // Markers clear during clickVerify's five-second pause; focus stays on a control.
+            return new Response(`<!DOCTYPE html><html><head><title>Just a moment...</title>
+              <script>(function(){window._cf_chl_opt = {cType: 'managed'};
+              var s = document.createElement('script'); s.src = '/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1?ray=8f';
+              document.head.appendChild(s);}());</script></head><body>
+              <input id="dest" autofocus>
+              <script>
+                document.getElementById("dest").addEventListener("keydown", () => { document.title = "pressed"; });
+                setTimeout(() => {
+                  document.title = "cleared";
+                  document.querySelectorAll("script").forEach(s => s.remove());
+                }, 2000);
+              </script></body></html>`,
+              { status: 403, headers: { "content-type": "text/html", ...cf } });
           case "/cf-header-only":
             // A cf-mitigated response with no challenge DOM markers (e.g. stripped by a proxy).
             return html("header-only challenge", { status: 403, headers: { ...cf, "cf-mitigated": "challenge" } });
@@ -885,6 +900,14 @@ describe.skipIf(!enabled)("integration", () => {
       expect(http).toBe(200);
       expect(body.message).toBe("Challenge solved!");
       expect(body.solution.turnstile_token).toBeNull();
+    }, 40000);
+
+    test("a challenge that clears during the click pause is not pressed", async () => {
+      const { http, body } = await v1({ cmd: "request.get", url: `${base}/challenge-fades-during-pause`, maxTimeout: 30000 });
+      expect(http).toBe(200);
+      expect(body.message).toBe("Challenge solved!");
+      expect(body.solution.response).toContain("<title>cleared</title>");
+      expect(body.solution.response).not.toContain("pressed");
     }, 40000);
 
     test("embedded widgets, incidental words and generic errors are returned as received", async () => {

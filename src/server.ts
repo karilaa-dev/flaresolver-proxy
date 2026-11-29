@@ -116,9 +116,9 @@ async function execute(c: Command, signal: AbortSignal | undefined) {
       });
       const { challengeSolved, ...result } = solution;
       return {
-        // Nothing is solved unless the request asked for Turnstile with tabs_till_verify. Known
-        // verification and access-denial pages are errors from navigate(); any other page,
-        // including generic error pages, is returned as Chrome rendered it.
+        // Challenge waiting runs for every request. Embedded Turnstile token extraction is opt-in
+        // via tabs_till_verify. Known verification and access-denial pages are errors from navigate();
+        // any other page, including generic error pages, is returned as Chrome rendered it.
         message: challengeSolved ? "Challenge solved!" : strict ? "Challenge not detected!" : "Page rendered by Chrome.",
         solution: result,
       };
@@ -250,6 +250,7 @@ export async function start() {
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
 
+  void probeChrome(); // Non-fatal: Karakeep may start Chrome after this service.
   if (config.testUrl) {
     const ok = await runStartupSelfTest(config.testUrl, { signal: stopping.signal });
     if (stopping.signal.aborted) return undefined; // shutdown() owns the exit.
@@ -266,7 +267,6 @@ export async function start() {
   });
   metrics = startMetricsServer();
   log.info(`Listening on http://${server.hostname}:${server.port}`);
-  if (!config.testUrl) void probeChrome(); // Non-fatal: Karakeep may start Chrome after this service.
   return server;
 }
 

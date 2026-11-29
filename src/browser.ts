@@ -405,9 +405,15 @@ async function resetFocus(page: Page, step: Step) {
 }
 
 /** Upstream's click_verify: pause, Tab to the widget, press Space, then click the verify button. */
-async function clickVerify(page: Page, tabs: number, step: Step, signal: AbortSignal) {
+async function clickVerify(
+  page: Page, tabs: number, step: Step, signal: AbortSignal, stillChallenged?: () => Promise<boolean>,
+) {
   try {
     await step(page.waitForTimeout(5000));
+    if (stillChallenged && !(await stillChallenged())) {
+      log.debug("Challenge cleared before verification input; not pressing keys.");
+      return;
+    }
     for (let i = 0; i < tabs; i++) {
       await step(page.keyboard.press("Tab"));
       await step(page.waitForTimeout(100));
@@ -497,7 +503,7 @@ async function detectBlock(
   return classifyBlock(response.status(), headers, signals);
 }
 
-/** Never interact with a page outside the requested Turnstile flow. */
+/** Report a verification or denial page that remains after challenge handling. */
 async function inspect(
   page: Page, response: Response, headers: Record<string, string>, step: Step, mitigatedHeader = true,
 ) {
@@ -509,7 +515,11 @@ async function inspect(
 }
 
 /** A challenge page's document can briefly vanish while it reloads itself; read across that gap. */
-async function readBlock(page: Page, documents: Awaited<ReturnType<typeof trackDocuments>>, step: Step) {
+async function readBlock(
+  page: Page, documents: Awaited<ReturnType<typeof trackDocuments>>, step: Step, required = true,
+) {
+  // The first check must not consume the request deadline on a document with no HTTP response.
+  const deadline = required ? Infinity : Date.now() + 1000;
   for (;;) {
     // A reloading challenge commits its response before its markers are parsed; wait for the DOM.
     await step(page.waitForLoadState("domcontentloaded"));
@@ -522,6 +532,7 @@ async function readBlock(page: Page, documents: Awaited<ReturnType<typeof trackD
         if (!isNavigationRace(error)) throw error;
       }
     }
+    if (Date.now() >= deadline) return undefined;
     await step(page.waitForTimeout(100));
   }
 }
@@ -530,16 +541,16 @@ async function readBlock(page: Page, documents: Awaited<ReturnType<typeof trackD
 async function challengeBeforeSolve(
   page: Page, documents: Awaited<ReturnType<typeof trackDocuments>>, step: Step,
 ) {
-  const { response, block } = await readBlock(page, documents, step);
-  if (block?.kind === "denial") throw new AccessDenied(block);
-  return block ? response : undefined;
+  const state = await readBlock(page, documents, step, false);
+  if (state?.block?.kind === "denial") throw new AccessDenied(state.block);
+  return state?.block ? state.response : undefined;
 }
 
 /**
  * Upstream waits up to BROWSER_WAIT_TIMEOUT for the challenge's titles and selectors to disappear,
- * and clicks verify only when that wait times out. Poll the document the same way. Runs only when
- * the request asked for Turnstile solving; the challenge loop presses Tab once, as upstream does.
- * A challenge seen before the widget interaction is passed in so clearing it in place counts.
+ * and clicks verify only when that wait times out. Poll the document the same way. Runs for every
+ * request; the challenge loop presses Tab once, as upstream does. A challenge seen before the
+ * widget interaction is passed in so clearing it in place counts.
  */
 async function waitForChallenge(
   page: Page, documents: Awaited<ReturnType<typeof trackDocuments>>, step: Step, signal: AbortSignal,
@@ -547,8 +558,9 @@ async function waitForChallenge(
 ) {
   let challengedOn = initialChallenge;
   let announced = initialChallenge !== undefined;
-  for (;;) {
-    const { response, block } = await readBlock(page, documents, step);
+  const first = await readBlock(page, documents, step, false);
+  if (!first) return { solved: false, challengedOn: undefined };
+  for (let response = first.response, block = first.block; ;) {
     if (!block) return { solved: challengedOn !== undefined, challengedOn };
     if (block.kind === "denial") throw new AccessDenied(block);
     if (!announced) {
@@ -557,16 +569,34 @@ async function waitForChallenge(
     }
     challengedOn = response;
     const deadline = Date.now() + config.browserWaitTimeoutMs;
+    let cleared = false;
     for (;;) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
       await step(page.waitForTimeout(Math.min(500, remaining)));
-      const next = await readBlock(page, documents, step);
-      if (!next.block) return { solved: true, challengedOn };
+      const next = await readBlock(page, documents, step, true);
+      if (!next) return { solved: true, challengedOn };
+      if (!next.block) {
+        cleared = true;
+        break;
+      }
       if (next.block.kind === "denial") throw new AccessDenied(next.block);
-      challengedOn = next.response;
+      response = next.response;
+      challengedOn = response;
     }
-    await clickVerify(page, 1, step, signal);
+    if (cleared) return { solved: true, challengedOn };
+    await clickVerify(page, 1, step, signal, async () => {
+      const state = await readBlock(page, documents, step, true);
+      return state?.block !== undefined;
+    });
+    const next = await readBlock(page, documents, step, true);
+    if (!next) return { solved: true, challengedOn };
+    response = next.response;
+    block = next.block;
+    if (block) {
+      challengedOn = response;
+      announced = true;
+    }
   }
 }
 
