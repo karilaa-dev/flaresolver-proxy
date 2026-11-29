@@ -530,9 +530,6 @@ async function inspect(
   throw new VerificationRequired(block.evidence);
 }
 
-/** Playwright's actionability/timeout error, as opposed to a navigation race. */
-const isPlaywrightTimeout = (error: unknown) => error instanceof Error && error.name === "TimeoutError";
-
 /** A challenge page's document can briefly vanish while it reloads itself; read across that gap. */
 async function readBlock(page: Page, documents: Awaited<ReturnType<typeof trackDocuments>>, step: Step) {
   // Bound only the missing-response gap. A committed HTTP document may take longer to parse.
@@ -548,9 +545,9 @@ async function readBlock(page: Page, documents: Awaited<ReturnType<typeof trackD
     missingSince = undefined;
     try {
       // A reloading challenge commits its response before its markers are parsed; wait for the DOM.
-      await step(page.waitForLoadState("domcontentloaded"));
+      // No fixed timeout: a still-loading HTTP document may use the whole request deadline.
+      await step(page.waitForLoadState("domcontentloaded", { timeout: 0 }));
     } catch (error) {
-      if (isPlaywrightTimeout(error)) return undefined;
       if (!isNavigationRace(error)) throw error;
       continue;
     }
