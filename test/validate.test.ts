@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { config, loadConfig, proxySettings } from "../src/config";
-import { pythonUnquote, upstreamFormFields, upstreamFormPage } from "../src/compat";
+import { contextEmulation, pythonUnquote, upstreamFormFields, upstreamFormPage } from "../src/compat";
 import { BadRequest, parseCommand } from "../src/validate";
 
 const bad = (body: unknown, match: RegExp) => {
@@ -181,6 +181,17 @@ describe("config", () => {
   test("proxySettings keeps only scheme and host", () => {
     expect(proxySettings("http://proxy:3128/ignored")).toEqual({ server: "http://proxy:3128" });
     expect(proxySettings("http://proxy:3128", "u")).toEqual({ server: "http://proxy:3128", username: "u", password: "" });
+  });
+});
+
+describe("Chrome context emulation", () => {
+  test("only the HeadlessChrome token is normalized for adapter-owned contexts", () => {
+    const headless = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36";
+    const regular = headless.replace("HeadlessChrome/", "Chrome/");
+    expect(contextEmulation(headless).userAgent).toBe(regular);
+    expect(contextEmulation(regular).userAgent).toBeUndefined();
+    expect(contextEmulation("CustomBrowser/1.0").userAgent).toBeUndefined();
+    expect(contextEmulation().userAgent).toBeUndefined();
   });
 });
 

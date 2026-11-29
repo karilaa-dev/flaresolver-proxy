@@ -35,9 +35,8 @@ export function browser() {
   return connection;
 }
 
-/** Probe the live CDP connection, including when the browser has previously answered. */
-export async function browserInfo(signal?: AbortSignal) {
-  const b = await browser();
+/** Probe one live CDP connection, including when the browser has previously answered. */
+async function readBrowserInfo(b: Browser, signal?: AbortSignal) {
   signal?.throwIfAborted();
   const session = await b.newBrowserCDPSession();
   const detach = () => session.detach().catch(() => {});
@@ -49,6 +48,10 @@ export async function browserInfo(signal?: AbortSignal) {
     signal?.removeEventListener("abort", detach);
     await detach();
   }
+}
+
+export async function browserInfo(signal?: AbortSignal) {
+  return readBrowserInfo(await browser(), signal);
 }
 
 /** Settle with `work`, or reject as soon as `signal` aborts. A late rejection of `work` is swallowed. */
@@ -136,10 +139,11 @@ const loopbackBypass = "localhost,127.0.0.1,[::1]";
 
 async function newContext(signal: AbortSignal, proxy?: ProxySettings) {
   const b = await browser();
+  const { userAgent } = await readBrowserInfo(b, signal);
   signal.throwIfAborted();
   const context = await b.newContext({
     acceptDownloads: false,
-    ...contextEmulation(),
+    ...contextEmulation(userAgent),
     ...(proxy && { proxy: { ...proxy, bypass: loopbackBypass } }),
   });
   if (signal.aborted) {

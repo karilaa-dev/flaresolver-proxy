@@ -100,6 +100,8 @@ describe.skipIf(!enabled)("integration", () => {
             return html(`<p id="env"></p><script>document.getElementById("env").textContent =
               [navigator.language, Intl.DateTimeFormat().resolvedOptions().timeZone].join("|");</script>`
               + `<p id="al">${req.headers.get("accept-language")}</p>`);
+          case "/ua":
+            return html(`<p id="ua">${req.headers.get("user-agent")}</p>`);
           case "/media-ext":
             return html('<img src="/m/a.png"><img src="/m/b.PNG"><link rel="stylesheet" href="/m/c.css"><img src="/m/d.php">media-ext');
           case "/cf-page":
@@ -338,6 +340,20 @@ describe.skipIf(!enabled)("integration", () => {
     expect(s.response).toContain("sent=abc");
     expect(s.cookies.map((c: any) => c.name).sort()).toEqual(["sent", "server"]);
     expect(s.userAgent).toContain("Chrome/");
+  });
+
+  test("adapter contexts send a regular Chrome UA without changing the browser's own UA", async () => {
+    const { http, body } = await v1({ cmd: "request.get", url: `${base}/ua` });
+    const root = (await (await handle(new Request("http://local/"))).json()) as any;
+    expect(http).toBe(200);
+    expect(body.solution.userAgent).toContain("Chrome/");
+    expect(body.solution.userAgent).not.toContain("HeadlessChrome");
+    expect(body.solution.response).toContain(`<p id="ua">${body.solution.userAgent}</p>`);
+    if (root.userAgent.includes("HeadlessChrome")) {
+      expect(root.userAgent).toBe(body.solution.userAgent.replace("Chrome/", "HeadlessChrome/"));
+    } else {
+      expect(body.solution.userAgent).toBe(root.userAgent);
+    }
   });
 
   test("request.post submits urlencoded form", async () => {
