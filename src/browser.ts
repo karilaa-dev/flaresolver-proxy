@@ -433,13 +433,15 @@ async function clickVerify(
   }
 
   if (!(await active())) return;
-  const handle = await page.locator(verifyButtonSelector).first().elementHandle({ timeout: 1000 }).catch(() => null);
+  const handle = await step(
+    page.locator(verifyButtonSelector).first().elementHandle({ timeout: 1000 }).catch(() => null),
+  );
   if (handle) {
     try {
-      // Bind the click to the element from the checked document: a navigation detaches it and
-      // the evaluation throws instead of clicking a control on the destination page.
-      if (await handle.isVisible() && await active()) {
-        await step(handle.evaluate(element => (element as HTMLElement).click()));
+      // A trusted Playwright click bound to the checked document: a navigation detaches the
+      // handle and the click throws instead of acting on the destination page.
+      if (await active()) {
+        await step(handle.click({ force: true, noWaitAfter: true, position: { x: 5, y: 7 }, timeout: 1000 }));
         log.debug("The Cloudflare 'Verify you are human' button found and clicked.");
       }
     } catch (error) {
@@ -532,7 +534,7 @@ async function inspect(
 
 /** A challenge page's document can briefly vanish while it reloads itself; read across that gap. */
 async function readBlock(page: Page, documents: Awaited<ReturnType<typeof trackDocuments>>, step: Step) {
-  // Bound only the missing-response gap. A committed HTTP document may take longer to parse.
+  // Bound only the missing-response gap. A committed HTTP document may use the request deadline.
   let missingSince: number | undefined;
   for (;;) {
     const response = await documents.current();
@@ -543,12 +545,15 @@ async function readBlock(page: Page, documents: Awaited<ReturnType<typeof trackD
       continue;
     }
     missingSince = undefined;
+    let ready: DocumentReadyState;
     try {
-      // A reloading challenge commits its response before its markers are parsed; wait for the DOM.
-      // No fixed timeout: a still-loading HTTP document may use the whole request deadline.
-      await step(page.waitForLoadState("domcontentloaded", { timeout: 0 }));
+      ready = await step(page.evaluate(() => document.readyState));
     } catch (error) {
       if (!isNavigationRace(error)) throw error;
+      continue;
+    }
+    if (ready === "loading") {
+      await step(page.waitForTimeout(100));
       continue;
     }
     const current = await documents.current();
@@ -630,6 +635,23 @@ async function waitForChallenge(
 }
 
 /**
+ * Upstream waits for the challenge document to be replaced after the markers clear, so a
+ * redirect that lands just after the challenge is not captured as the response.
+ */
+async function waitForReplacement(
+  page: Page, documents: Awaited<ReturnType<typeof trackDocuments>>, step: Step, initial: Response | undefined,
+) {
+  if (!initial) return;
+  const deadline = Date.now() + config.browserWaitTimeoutMs;
+  while (Date.now() < deadline) {
+    const current = await documents.current();
+    if (current && current !== initial) return;
+    if (page.url() !== initial.url()) return;
+    await step(page.waitForTimeout(100));
+  }
+}
+
+/**
  * Render one request. `persistent` reuses the context's session tab and leaves it on the final page;
  * otherwise the tab is the caller's to discard with its context.
  */
@@ -687,6 +709,7 @@ export async function navigate(context: BrowserContext, req: Navigation, signal:
     const watch = await waitForChallenge(page, documents, step, signal, initialChallenge);
     const challengeSolved = watch.solved;
     const challengedResponse = watch.challengedOn;
+    if (challengeSolved) await waitForReplacement(page, documents, step, challengedResponse);
     if (!req.returnOnlyCookies && req.waitInSeconds) {
       await step(page.waitForTimeout(Math.min(req.waitInSeconds * 1000, MAX_DEADLINE_MS)));
     }
