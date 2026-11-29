@@ -535,30 +535,33 @@ const isPlaywrightTimeout = (error: unknown) => error instanceof Error && error.
 
 /** A challenge page's document can briefly vanish while it reloads itself; read across that gap. */
 async function readBlock(page: Page, documents: Awaited<ReturnType<typeof trackDocuments>>, step: Step) {
-  // Give a missing or stalled response one second. A non-HTTP document must fail, not consume the deadline.
-  const deadline = Date.now() + 1000;
+  // Bound only the missing-response gap. A committed HTTP document may take longer to parse.
+  let missingSince: number | undefined;
   for (;;) {
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) return undefined;
+    const response = await documents.current();
+    if (!response) {
+      missingSince ??= Date.now();
+      if (Date.now() - missingSince >= 1000) return undefined;
+      await step(page.waitForTimeout(100));
+      continue;
+    }
+    missingSince = undefined;
     try {
       // A reloading challenge commits its response before its markers are parsed; wait for the DOM.
-      // Bound the wait too: a stalled blob:/data: document never reaches DOMContentLoaded.
-      await step(page.waitForLoadState("domcontentloaded", { timeout: remaining }));
+      await step(page.waitForLoadState("domcontentloaded"));
     } catch (error) {
       if (isPlaywrightTimeout(error)) return undefined;
       if (!isNavigationRace(error)) throw error;
+      continue;
     }
-    const response = await documents.current();
-    if (response) {
-      const headers = await step(response.allHeaders());
-      try {
-        return { response, block: await detectBlock(page, response, headers, step, false) };
-      } catch (error) {
-        if (!isNavigationRace(error)) throw error;
-      }
+    const current = await documents.current();
+    if (!current) continue;
+    const headers = await step(current.allHeaders());
+    try {
+      return { response: current, block: await detectBlock(page, current, headers, step, false) };
+    } catch (error) {
+      if (!isNavigationRace(error)) throw error;
     }
-    if (Date.now() >= deadline) return undefined;
-    await step(page.waitForTimeout(100));
   }
 }
 
