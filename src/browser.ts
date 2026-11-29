@@ -526,22 +526,33 @@ async function readBlock(page: Page, documents: Awaited<ReturnType<typeof trackD
   }
 }
 
+/** A challenge already on the page before the widget interaction; its response carries the markers. */
+async function challengeBeforeSolve(
+  page: Page, documents: Awaited<ReturnType<typeof trackDocuments>>, step: Step,
+) {
+  const { response, block } = await readBlock(page, documents, step);
+  if (block?.kind === "denial") throw new AccessDenied(block);
+  return block ? response : undefined;
+}
+
 /**
  * Upstream waits up to BROWSER_WAIT_TIMEOUT for the challenge's titles and selectors to disappear,
  * and clicks verify only when that wait times out. Poll the document the same way. Runs only when
  * the request asked for Turnstile solving; the challenge loop presses Tab once, as upstream does.
+ * A challenge seen before the widget interaction is passed in so clearing it in place counts.
  */
 async function waitForChallenge(
   page: Page, documents: Awaited<ReturnType<typeof trackDocuments>>, step: Step, signal: AbortSignal,
+  initialChallenge?: Response,
 ) {
-  let detected = false;
-  let challengedOn: Response | undefined;
+  let challengedOn = initialChallenge;
+  let announced = initialChallenge !== undefined;
   for (;;) {
     const { response, block } = await readBlock(page, documents, step);
-    if (!block) return { solved: detected, challengedOn };
+    if (!block) return { solved: challengedOn !== undefined, challengedOn };
     if (block.kind === "denial") throw new AccessDenied(block);
-    if (!detected) {
-      detected = true;
+    if (!announced) {
+      announced = true;
       log.info(`Detected ${block.evidence} on ${new URL(response.url()).host}; waiting for it to clear.`);
     }
     challengedOn = response;
@@ -589,19 +600,27 @@ export async function navigate(context: BrowserContext, req: Navigation, signal:
     // Upstream's tabs_till_verify applies to GET only; POST ignores it.
     const solveCaptcha = req.tabsTillVerify !== undefined && req.postData === undefined;
     let turnstileToken: string | null = null;
+    let initialChallenge: Response | undefined;
     if (strict) {
       // Upstream navigates, sets cookies for the page it landed on (after redirects), then loads again.
       await open();
       // Upstream solves the CAPTCHA before installing input cookies and reloading.
-      if (solveCaptcha) turnstileToken = await solveTurnstile(page, req.tabsTillVerify!, step, signal);
+      if (solveCaptcha) {
+        initialChallenge = await challengeBeforeSolve(page, documents, step);
+        turnstileToken = await solveTurnstile(page, req.tabsTillVerify!, step, signal);
+      }
       if (req.seleniumCookies?.length) {
         await addSeleniumCookies(cdp, page.url(), req.seleniumCookies, step);
         await open();
+        initialChallenge = undefined; // the reload replaced the document the widget was solved on
       }
     } else {
       if (req.cookies.length) await step(context.addCookies(req.cookies));
       await open();
-      if (solveCaptcha) turnstileToken = await solveTurnstile(page, req.tabsTillVerify!, step, signal);
+      if (solveCaptcha) {
+        initialChallenge = await challengeBeforeSolve(page, documents, step);
+        turnstileToken = await solveTurnstile(page, req.tabsTillVerify!, step, signal);
+      }
     }
     // Settle any navigation the page itself started (e.g. meta refresh) without solving anything.
     await step(page.waitForLoadState("load"));
@@ -609,7 +628,7 @@ export async function navigate(context: BrowserContext, req: Navigation, signal:
     let challengeSolved = false;
     let challengedResponse: Response | undefined;
     if (solveCaptcha) {
-      const watch = await waitForChallenge(page, documents, step, signal);
+      const watch = await waitForChallenge(page, documents, step, signal, initialChallenge);
       challengeSolved = watch.solved;
       challengedResponse = watch.challengedOn;
     }

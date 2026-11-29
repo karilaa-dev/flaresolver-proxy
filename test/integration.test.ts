@@ -182,6 +182,24 @@ describe.skipIf(!enabled)("integration", () => {
                 });
               </script></body></html>`,
               { status: 403, headers: { "content-type": "text/html", "cf-mitigated": "challenge", ...cf } });
+          case "/turnstile-challenge-inline":
+            // The first widget click both fills the token and clears the challenge markers in place.
+            return new Response(`<!DOCTYPE html><html><head><title>Just a moment...</title>
+              <script>(function(){window._cf_chl_opt = {cType: 'managed'};
+              var s = document.createElement('script'); s.src = '/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1?ray=8f';
+              document.head.appendChild(s);}());</script></head><body>
+              <form><input name="cf-turnstile-response" type="hidden" value=""></form>
+              <div id="challenge-error-text">Enable JavaScript and cookies to continue</div>
+              <script>
+                document.addEventListener("keydown", event => {
+                  if (event.code !== "Space" && event.key !== " ") return;
+                  document.querySelector("input[name='cf-turnstile-response']").value = "token-inline";
+                  document.title = "solved";
+                  document.getElementById("challenge-error-text")?.remove();
+                  document.querySelectorAll("script").forEach(s => s.remove());
+                });
+              </script></body></html>`,
+              { status: 403, headers: { "content-type": "text/html", "cf-mitigated": "challenge", ...cf } });
           case "/turnstile-navigate":
             // The widget submits the form as soon as verification succeeds.
             return html(`<input name="cf-turnstile-response" type="hidden" value="">
@@ -640,6 +658,17 @@ describe.skipIf(!enabled)("integration", () => {
       expect(http).toBe(500);
       expect(body.message).toContain("Site requires verification (Cloudflare challenge, cf-mitigated: challenge)");
       expect(body.solution).toBeUndefined();
+    }, 40000);
+
+    test("a widget that clears the challenge in place still returns the token", async () => {
+      const { http, body } = await v1({
+        cmd: "request.get", url: `${base}/turnstile-challenge-inline`, tabs_till_verify: 1, maxTimeout: 30000,
+      });
+      expect(http).toBe(200);
+      expect(body.message).toBe("Challenge solved!");
+      expect(body.solution.turnstile_token).toBe("token-inline");
+      expect(body.solution.headers["cf-mitigated"]).toBe("challenge");
+      expect(body.solution.response).toContain("<title>solved</title>");
     }, 40000);
 
     test("a challenge that clears during the wait is not clicked", async () => {
