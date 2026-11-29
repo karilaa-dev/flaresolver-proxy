@@ -1,0 +1,27 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>flaresolver-proxy</Name>
+  <Repository>ghcr.io/karilaa-dev/flaresolver-proxy:latest</Repository>
+  <Registry>https://github.com/karilaa-dev/flaresolver-proxy/pkgs/container/flaresolver-proxy</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/karilaa-dev/flaresolver-proxy/issues</Support>
+  <Project>https://github.com/karilaa-dev/flaresolver-proxy</Project>
+  <Overview>FlareSolverr-compatible /v1 API that renders pages with an existing Chrome (for example Karakeep's) over the Chrome DevTools Protocol. It does not bundle Chrome and does not solve challenges or CAPTCHAs. The API has no authentication: expose it only on a trusted network. The default tag follows published releases. Use :v0.9 to pin that release.</Overview>
+  <Category>Tools: Network:Proxy</Category>
+  <WebUI/>
+  <TemplateURL>https://raw.githubusercontent.com/karilaa-dev/flaresolver-proxy/main/unraid/flaresolver-proxy.xml</TemplateURL>
+  <Icon/>
+  <ExtraParams/>
+  <PostArgs/>
+  <CPUset/>
+  <Requires>A Chrome or Chromium instance with remote debugging reachable from this container (for example Karakeep's chrome container on port 9222).</Requires>
+  <Config Name="API port" Target="8191" Default="8191" Mode="tcp" Description="FlareSolverr-compatible API (POST /v1, GET /health, GET /ready)." Type="Port" Display="always" Required="true" Mask="false">8191</Config>
+  <Config Name="Chrome endpoint" Target="CHROME_ENDPOINT" Default="" Mode="" Description="Chrome remote-debugging URL as seen from this container, e.g. http://CHROME_IP:9222. Use an IP address: Chrome rejects DevTools requests whose Host header is a name other than localhost." Type="Variable" Display="always" Required="true" Mask="false"/>
+  <Config Name="Max concurrency" Target="MAX_CONCURRENCY" Default="2" Mode="" Description="Pages rendered at once; extra requests queue." Type="Variable" Display="advanced" Required="false" Mask="false">2</Config>
+  <Config Name="Max sessions" Target="MAX_SESSIONS" Default="10" Mode="" Description="Named sessions that can exist at once." Type="Variable" Display="advanced" Required="false" Mask="false">10</Config>
+  <Config Name="Default timeout (ms)" Target="DEFAULT_TIMEOUT_MS" Default="60000" Mode="" Description="Deadline for requests without maxTimeout." Type="Variable" Display="advanced" Required="false" Mask="false">60000</Config>
+  <Config Name="Log level" Target="LOG_LEVEL" Default="info" Mode="" Description="debug, info, warning or error." Type="Variable" Display="advanced" Required="false" Mask="false">info</Config>
+</Container>

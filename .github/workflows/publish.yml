@@ -1,0 +1,99 @@
+name: Publish image
+
+# main pushes publish :main. A published GitHub Release publishes its exact tag (for
+# example :v0.9) and :latest from the same build.
+on:
+  push:
+    branches: [main]
+  release:
+    types: [published]
+
+permissions: {}
+
+env:
+  IMAGE: ghcr.io/karilaa-dev/flaresolver-proxy
+
+jobs:
+  publish:
+    runs-on: avrea-ubuntu-latest-2-vcpu
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    # One run per ref at a time. For main, a newer push cancels the older run, so an old
+    # commit can never finish after a new one. Releases each get their own group.
+    concurrency:
+      group: publish-${{ github.event_name == 'release' && format('release-{0}', github.event.release.tag_name) || 'main' }}
+      cancel-in-progress: ${{ github.event_name == 'push' }}
+    steps:
+      - name: Resolve image tag
+        id: tag
+        env:
+          EVENT: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = release ]; then tag="$RELEASE_TAG"; else tag=main; fi
+          # Docker tag grammar; reserved names would clobber the moving tags.
+          if ! [[ "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::'$tag' is not a valid Docker tag"; exit 1
+          fi
+          if [ "$EVENT" = release ] && { [ "$tag" = main ] || [ "$tag" = latest ]; }; then
+            echo "::error::release tag '$tag' is reserved"; exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      # For a release this checks out the tagged commit (GITHUB_SHA of the release event).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Typecheck and unit tests
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: test
+          platforms: linux/amd64
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # A re-run of an old main run must not overwrite :main with a stale commit.
+      - name: Check main still points at this commit
+        if: github.event_name == 'push'
+        id: fresh
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          head=$(git ls-remote "https://github.com/$REPO.git" refs/heads/main | cut -f1)
+          if [ "$head" = "$GITHUB_SHA" ]; then echo "push=true" >> "$GITHUB_OUTPUT"
+          else echo "::notice::main moved to $head; not publishing $GITHUB_SHA"; echo "push=false" >> "$GITHUB_OUTPUT"; fi
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: github.event_name == 'release' || steps.fresh.outputs.push == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        if: github.event_name == 'release' || steps.fresh.outputs.push == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: runtime
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.tag.outputs.tag }}
+            ${{ github.event_name == 'release' && format('{0}:latest', env.IMAGE) || '' }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.tag.outputs.tag }}
+            org.opencontainers.image.title=flaresolver-proxy
+            org.opencontainers.image.description=FlareSolverr-compatible /v1 API that renders pages with an existing Chrome over CDP
+          cache-from: type=gha

@@ -1,0 +1,19 @@
+{
+  "name": "karakeep-flaresolverr",
+  "version": "0.9.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bun run src/server.ts",
+    "test": "bun test test/validate.test.ts test/server.test.ts",
+    "test:integration": "INTEGRATION=1 bun test --timeout 30000 test/",
+    "typecheck": "tsc -p ."
+  },
+  "dependencies": {
+    "playwright-core": "1.65.1"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "typescript": "7.0.2"
+  }
+}

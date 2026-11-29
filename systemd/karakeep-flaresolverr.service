@@ -1,0 +1,24 @@
+# User unit. Install:
+#   mkdir -p ~/.config/systemd/user ~/.config/karakeep-flaresolverr
+#   cp systemd/karakeep-flaresolverr.service ~/.config/systemd/user/
+#   cp .env.example ~/.config/karakeep-flaresolverr/env   # optional overrides
+#   systemctl --user daemon-reload && systemctl --user enable --now karakeep-flaresolverr
+# To keep it running while logged out: loginctl enable-linger "$USER"
+[Unit]
+Description=FlareSolverr-compatible API backed by Karakeep's Chrome (CDP)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/flaresolver-proxy
+EnvironmentFile=-%h/.config/karakeep-flaresolverr/env
+ExecStart=%h/.bun/bin/bun run src/server.ts
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

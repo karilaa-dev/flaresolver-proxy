@@ -1,0 +1,7 @@
+# Allowlist: only what the image stages need.
+*
+!package.json
+!bun.lock
+!tsconfig.json
+!src/
+!test/
