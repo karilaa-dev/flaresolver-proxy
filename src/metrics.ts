@@ -22,8 +22,8 @@ const now = () => Date.now() / 1000;
 
 /**
  * Upstream's result mapping: "Challenge solved!" → solved, "Challenge not detected!" → not_detected,
- * "Error…" → error, anything else → unknown. This service never sends either challenge message, so
- * successful renders count as "unknown".
+ * "Error…" → error, anything else → unknown. Ordinary successful renders count as "unknown" by
+ * default and as "not_detected" in strict mode.
  */
 export function resultOf(message: string) {
   if (message === "Challenge solved!") return "solved";

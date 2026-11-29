@@ -287,12 +287,12 @@ async function trackDocuments(page: Page, cdp: CDPSession, step: Step) {
   };
   const onResponse = (response: Response) => {
     const request = response.request();
-    if (request.isNavigationRequest() && request.frame() === page.mainFrame() && isDocumentCandidate(response.status())) {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame() && /^https?:/.test(response.url()) && isDocumentCandidate(response.status())) {
       entry(response.url()).responses.push(response);
     }
   };
   cdp.on("Network.responseReceived", event => {
-    if (event.type === "Document" && event.frameId === frameTree.frame.id
+    if (event.type === "Document" && event.requestId === event.loaderId && event.frameId === frameTree.frame.id
         && /^https?:/.test(event.response.url) && isDocumentCandidate(event.response.status)) {
       entry(event.response.url).loaders.push(event.loaderId);
     }
@@ -461,7 +461,9 @@ export async function navigate(context: BrowserContext, req: Navigation, signal:
     };
   } finally {
     documents?.stop();
-    await page.unrouteAll({ behavior: "ignoreErrors" }).catch(() => {});
+    if (req.disableMedia && !strict && persistent && !signal.aborted) {
+      await page.unrouteAll({ behavior: "ignoreErrors" }).catch(() => {});
+    }
     const detach = attaching.then(session => session.detach()).catch(() => {});
     if (!signal.aborted) await detach;
     if (!persistent) await page.close().catch(() => {});

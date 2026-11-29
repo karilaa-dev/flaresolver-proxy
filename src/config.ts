@@ -116,7 +116,7 @@ export function loadConfig(env: Env = process.env) {
   // Non-fatal notes, logged once at startup (the logger depends on this config).
   const warnings: string[] = [];
   const locale = normalizeLocale(env.LANG);
-  if (env.LANG && !locale && !/^(C|POSIX)([.@]|$)/.test(env.LANG.trim())) {
+  if (env.LANG?.trim() && !locale && !/^(C|POSIX)([.@]|$)/.test(env.LANG.trim())) {
     warnings.push(`LANG=${JSON.stringify(env.LANG)} is not a recognizable locale; Chrome's default language is used.`);
   }
   const timezoneId = normalizeTimezone(env.TZ);

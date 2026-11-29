@@ -74,6 +74,7 @@ wait_for() {
   log "$name ready at $url"
 }
 upstream_running() { [[ "$("${docker[@]}" inspect -f '{{.State.Running}}' "$upstream_name" 2>/dev/null)" == true ]]; }
+chrome_running() { [[ "$("${docker[@]}" inspect -f '{{.State.Running}}' "$chrome_name" 2>/dev/null)" == true ]]; }
 adapter_running() { kill -0 "$adapter_pid" 2>/dev/null; }
 
 # ---- Chrome for the adapter --------------------------------------------------------------
@@ -84,10 +85,10 @@ if [[ "${CONFORMANCE_CHROME:-}" == container ]]; then
   started_chrome=1
   export CHROME_ENDPOINT="http://127.0.0.1:$chrome_port"
   if [[ -z "${FIXTURE_HOST:-}" ]]; then
-    FIXTURE_HOST=$("${docker[@]}" network inspect bridge -f '{{range .IPAM.Config}}{{.Gateway}}{{end}}')
+    FIXTURE_HOST=$("${docker[@]}" network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')
     export FIXTURE_HOST
   fi
-  wait_for chrome "$CHROME_ENDPOINT/json/version" 'r.ok && typeof b?.Browser === "string"'
+  wait_for chrome "$CHROME_ENDPOINT/json/version" 'r.ok && typeof b?.Browser === "string"' chrome_running
 elif [[ -z "${CHROME_ENDPOINT:-}" && -z "${CONFORMANCE_ADAPTER_URL:-}" ]]; then
   log "set CHROME_ENDPOINT (an existing Chrome) or CONFORMANCE_CHROME=container"; exit 2
 fi

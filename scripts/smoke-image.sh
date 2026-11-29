@@ -58,7 +58,7 @@ case "$emulation" in
     # shellcheck disable=SC2016 # $BUILDPLATFORM is for BuildKit, not the shell.
     printf 'FROM --platform=$BUILDPLATFORM %s AS qemu\nFROM %s\nCOPY --from=qemu /usr/bin/%s /usr/local/bin/%s\n' \
       "$qemu_image" "$image" "$qemu" "$qemu" \
-      | "${docker[@]}" build -q --platform "$platform" -t "$derived" - >/dev/null
+      | "${docker[@]}" buildx build --builder default --load -q --platform "$platform" -t "$derived" - >/dev/null
     run_image=$derived
     # Without binfmt, the program sees QEMU's argument after the path as its argv[0], so each
     # command names its program twice: qemu-<arch> /bin/sh /bin/sh -c ...
