@@ -102,7 +102,7 @@ export async function runStartupSelfTest(url: string, options: SelfTestOptions =
   return true;
 }
 
-/** Without TEST_URL: a non-fatal CDP probe (no page, no network traffic) so a missing Chrome shows up in the log. */
+/** A non-fatal startup CDP probe: Chrome reachability, version and the headless warning. */
 export async function probeChrome(probe: (signal: AbortSignal) => Promise<{ userAgent: string; product?: string }> = browserInfo) {
   try {
     const info = await probe(AbortSignal.timeout(10000));
