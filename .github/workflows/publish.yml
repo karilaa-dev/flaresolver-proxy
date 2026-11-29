@@ -1,7 +1,8 @@
 name: Publish image
 
 # main pushes publish :main. A published GitHub Release publishes its exact tag (for
-# example :v0.9) and :latest from the same build.
+# example :v0.9) and :latest from the same build. Every tag is a linux/amd64 + linux/arm64 index;
+# both platforms are smoke-tested before login, so a failure on either publishes neither.
 on:
   push:
     branches: [main]
@@ -47,6 +48,7 @@ jobs:
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
+      # The test stage runs on the build platform (see Dockerfile), so it covers both image platforms.
       - name: Typecheck and unit tests
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -54,8 +56,45 @@ jobs:
           target: test
           platforms: linux/amd64
           push: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=test
+          cache-to: type=gha,scope=test,mode=max
+
+      # Each platform is built into the local image store and started before anything is pushed.
+      # Every Dockerfile RUN step runs on the amd64 build platform, so no emulator is needed to build.
+      - name: Build linux/amd64 for smoke test
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: runtime
+          platforms: linux/amd64
+          load: true
+          tags: flaresolver-proxy-smoke:amd64
+          cache-from: |
+            type=gha,scope=test
+            type=gha,scope=runtime-amd64
+          cache-to: type=gha,scope=runtime-amd64,mode=max
+
+      - name: Build linux/arm64 for smoke test
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: runtime
+          platforms: linux/arm64
+          load: true
+          tags: flaresolver-proxy-smoke:arm64
+          cache-from: |
+            type=gha,scope=test
+            type=gha,scope=runtime-arm64
+          cache-to: type=gha,scope=runtime-arm64,mode=max
+
+      - name: Smoke test linux/amd64
+        run: scripts/smoke-image.sh flaresolver-proxy-smoke:amd64 linux/amd64
+
+      # User-mode QEMU inside a throwaway derived container; the runner's binfmt is left alone.
+      - name: Smoke test linux/arm64 (emulated)
+        env:
+          SMOKE_EMULATION: qemu-user
+        run: scripts/smoke-image.sh flaresolver-proxy-smoke:arm64 linux/arm64
 
       - name: Select tags for this build
         id: publish
@@ -94,7 +133,7 @@ jobs:
         with:
           context: .
           target: runtime
-          platforms: linux/amd64
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.publish.outputs.tags }}
           labels: |
@@ -103,4 +142,7 @@ jobs:
             org.opencontainers.image.version=${{ steps.tag.outputs.tag }}
             org.opencontainers.image.title=flaresolver-proxy
             org.opencontainers.image.description=FlareSolverr-compatible /v1 API that renders pages with an existing Chrome over CDP
-          cache-from: type=gha
+          cache-from: |
+            type=gha,scope=test
+            type=gha,scope=runtime-amd64
+            type=gha,scope=runtime-arm64

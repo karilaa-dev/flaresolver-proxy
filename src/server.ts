@@ -1,10 +1,12 @@
 import type { Server } from "bun";
 import { adapterName, adapterVersion, compatVersion, config, type ProxySettings } from "./config";
 import {
-  acquireSlot, browserInfo, createSession, destroy, disconnect, inSession, navigate,
+  AccessDenied, acquireSlot, browserInfo, createSession, destroy, disconnect, inSession, navigate,
   sessionContext, sessionIds, temporaryContext,
 } from "./browser";
+import { strictCompat, upstreamDeniedMessage } from "./compat";
 import { log } from "./log";
+import { probeChrome, runStartupSelfTest } from "./startup";
 import { hostname, record, startMetricsServer } from "./metrics";
 import { BadRequest, parseCommand, type Command } from "./validate";
 
@@ -43,15 +45,25 @@ async function withDeadline<T>(ms: number, outer: AbortSignal | undefined, work:
 const describeProxy = (proxy?: ProxySettings) => (proxy ? `${proxy.server}${proxy.username !== undefined ? " (auth)" : ""}` : "direct");
 
 async function load(c: Extract<Command, { nav: unknown }>, signal: AbortSignal) {
-  // An explicit request proxy wins over PROXY_URL, as upstream; for a session see sessionContext.
+  // An explicit request proxy wins over PROXY_URL, as upstream.
   const proxy = c.proxy ?? config.defaultProxy;
+  const strict = c.nav.strict === true;
   if (c.session) {
     const id = c.session;
     return inSession(id, async () => {
       const release = await acquireSlot(signal);
       try {
-        if (c.proxy && sessionIds().includes(id)) log.debug(`Session ${JSON.stringify(id)} exists; its own proxy is used, not the request's.`);
-        return await navigate(await sessionContext(id, c.ttlMinutes, signal, proxy), c.nav, signal);
+        const exists = sessionIds().includes(id);
+        if (c.proxy && exists) log.debug(`Session ${JSON.stringify(id)} exists; its own proxy is used, not the request's.`);
+        // Default: a session created or rotated here keeps the request/PROXY_URL proxy (sticky).
+        // Strict: FlareSolverr v3.5.2 creates and TTL-recreates such sessions without any proxy.
+        if (strict && proxy && !exists) {
+          log.warn(`Strict compatibility: session ${JSON.stringify(id)} is created without a proxy (${describeProxy(proxy)} not applied), as FlareSolverr v3.5.2 does.`);
+        }
+        const context = strict
+          ? await sessionContext(id, c.ttlMinutes, signal, undefined, "direct")
+          : await sessionContext(id, c.ttlMinutes, signal, proxy);
+        return await navigate(context, c.nav, signal, true);
       } finally {
         release();
       }
@@ -69,6 +81,12 @@ async function load(c: Extract<Command, { nav: unknown }>, signal: AbortSignal) 
   } finally {
     release();
   }
+}
+
+/** Upstream wraps every request.* failure as "Error solving the challenge. <reason>". */
+function upstreamFailure(error: unknown) {
+  const reason = error instanceof AccessDenied && error.block.vendor === "Cloudflare" ? upstreamDeniedMessage : describe(error);
+  return new Error(`Error solving the challenge. ${reason}`);
 }
 
 async function execute(c: Command, signal: AbortSignal | undefined) {
@@ -92,11 +110,15 @@ async function execute(c: Command, signal: AbortSignal | undefined) {
       return { message: created ? "Session created successfully." : "Session already exists.", session: id };
     }
     default: {
-      const solution = await withDeadline(c.timeoutMs, signal, s => load(c, s));
+      const strict = c.nav.strict === true;
+      const solution = await withDeadline(c.timeoutMs, signal, s => load(c, s)).catch(error => {
+        throw strict ? upstreamFailure(error) : error;
+      });
       return {
-        // Nothing is solved. A Cloudflare challenge (cf-mitigated: challenge) is an error from navigate();
-        // any other page, including block pages, is returned as Chrome rendered it.
-        message: "Page rendered by Chrome.",
+        // Nothing is solved. Known verification and access-denial pages are errors from navigate(); any
+        // other page, including generic error pages, is returned as Chrome rendered it. Strict mode uses
+        // upstream's message for "no challenge seen", which is exactly what happened.
+        message: strict ? "Challenge not detected!" : "Page rendered by Chrome.",
         solution,
       };
     }
@@ -192,13 +214,48 @@ export async function handle(req: Request, server?: Server<unknown>) {
     adapter: {
       name: adapterName,
       version: adapterVersion,
-      compatibility: `Partial FlareSolverr ${compatVersion} /v1 API. Pages are rendered by Chrome as received; Cloudflare challenges (cf-mitigated: challenge) are reported as errors and never solved.`,
+      compatibility: `Partial FlareSolverr ${compatVersion} /v1 API${strictCompat() ? " (strict compatibility)" : ""}. Pages are rendered by Chrome as received; Cloudflare and DDoS-Guard verification pages and Cloudflare block pages are reported as errors and never solved.`,
     },
   });
 }
 
-export function start() {
-  const server = Bun.serve({
+/**
+ * Process entrypoint: LOG_FILE, startup notes, the optional TEST_URL self-test (before listening, as
+ * upstream tests its browser before serving), then the HTTP server(s). SIGTERM/SIGINT stop cleanly.
+ */
+export async function start() {
+  if (config.logFile) log.openFile(config.logFile);
+  log.info(`${adapterName} ${adapterVersion} (FlareSolverr ${compatVersion} API) starting`);
+  if (log.file) log.info(`Logging to LOG_FILE ${log.file}`);
+  for (const warning of config.warnings) log.warn(warning);
+  if (config.strictCompat) log.info("FLARESOLVERR_STRICT_COMPAT is on.");
+  if (config.locale) log.debug(`Locale from LANG: ${config.locale}`);
+  if (config.timezoneId) log.debug(`Time zone from TZ: ${config.timezoneId}`);
+  if (config.defaultProxy) log.info(`Default proxy (PROXY_URL): ${describeProxy(config.defaultProxy)}`);
+
+  const stopping = new AbortController();
+  let server: Server<unknown> | undefined;
+  let metrics: ReturnType<typeof startMetricsServer>;
+  const shutdown = async () => {
+    if (stopping.signal.aborted) return;
+    stopping.abort(new Error("Shutting down."));
+    log.info("Shutting down");
+    await metrics?.stop(true).catch(() => {});
+    await server?.stop(true).catch(() => {});
+    await disconnect();
+    log.closeFile();
+    process.exit(0);
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+
+  if (config.testUrl) {
+    const ok = await runStartupSelfTest(config.testUrl, { signal: stopping.signal });
+    if (stopping.signal.aborted) return undefined; // shutdown() owns the exit.
+    if (!ok) throw new StartupError("TEST_URL self-test failed; not starting. Fix Chrome/network access or unset TEST_URL.");
+  }
+
+  server = Bun.serve({
     hostname: config.host,
     port: config.port,
     maxRequestBodySize: config.maxBodyBytes,
@@ -206,21 +263,19 @@ export function start() {
     fetch: handle,
     error: error => json({ status: "error", message: `Error: ${describe(error)}` }, 500),
   });
-  const metrics = startMetricsServer();
-  log.info(`${adapterName} ${adapterVersion} (FlareSolverr ${compatVersion} API) listening on http://${server.hostname}:${server.port}`);
-  if (config.defaultProxy) log.info(`Default proxy (PROXY_URL): ${describeProxy(config.defaultProxy)}`);
-  let stopping = false;
-  const shutdown = async () => {
-    if (stopping) return;
-    stopping = true;
-    await metrics?.stop(true);
-    await server.stop(true);
-    await disconnect();
-    process.exit(0);
-  };
-  process.on("SIGTERM", shutdown);
-  process.on("SIGINT", shutdown);
+  metrics = startMetricsServer();
+  log.info(`Listening on http://${server.hostname}:${server.port}`);
+  if (!config.testUrl) void probeChrome(); // Non-fatal: Karakeep may start Chrome after this service.
   return server;
 }
 
-if (import.meta.main) start();
+class StartupError extends Error {}
+
+if (import.meta.main) {
+  start().catch(async error => {
+    log.error(error instanceof StartupError ? error.message : `Startup failed: ${describe(error)}`);
+    await disconnect().catch(() => {});
+    log.closeFile();
+    process.exit(1);
+  });
+}

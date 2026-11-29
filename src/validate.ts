@@ -1,5 +1,6 @@
 import { config, proxySettings, type ProxySettings } from "./config";
 import type { Cookies, Navigation } from "./browser";
+import { strictCompat, type SeleniumCookieInput } from "./compat";
 
 /** A request the service rejects. Like upstream FlareSolverr, /v1 reports it as HTTP 500 with status "error". */
 export class BadRequest extends Error {}
@@ -100,6 +101,39 @@ function cookies(value: unknown, pageUrl: URL): Cookies {
 }
 
 /**
+ * Strict mode: cookies as Selenium's add_cookie receives them. Domain and path defaults are left to the
+ * browser step, which applies them to the page the first navigation landed on (as ChromeDriver does).
+ * Only `expiry` sets a lifetime; ChromeDriver ignores `expires` and other fields.
+ */
+function seleniumCookies(value: unknown): SeleniumCookieInput[] {
+  if (!present(value)) return [];
+  if (!Array.isArray(value)) throw new BadRequest("'cookies' must be an array.");
+  return value.map((raw, index) => {
+    const where = `cookies[${index}]`;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new BadRequest(`${where} must be an object.`);
+    const c = raw as Body;
+    if (typeof c.name !== "string" || !c.name) throw new BadRequest(`${where}.name must be a non-empty string.`);
+    if (typeof c.value !== "string") throw new BadRequest(`${where}.value must be a string.`);
+    const cookie: SeleniumCookieInput = { name: c.name, value: c.value };
+    for (const key of ["path", "domain"] as const) {
+      if (!present(c[key]) || c[key] === "") continue;
+      if (typeof c[key] !== "string") throw new BadRequest(`${where}.${key} must be a string.`);
+      cookie[key] = c[key] as string;
+    }
+    if (present(c.secure)) cookie.secure = bool(c, "secure", false, `${where}.secure`);
+    if (present(c.httpOnly)) cookie.httpOnly = bool(c, "httpOnly", false, `${where}.httpOnly`);
+    if (present(c.sameSite) && c.sameSite !== "") {
+      const canonical = typeof c.sameSite === "string" ? sameSite[c.sameSite.toLowerCase()] : undefined;
+      if (!canonical) throw new BadRequest(`${where}.sameSite must be Strict, Lax or None.`);
+      cookie.sameSite = canonical;
+    }
+    const expiry = number(c.expiry, `${where}.expiry`);
+    if (expiry !== undefined) cookie.expiry = expiry;
+    return cookie;
+  });
+}
+
+/**
  * `proxy: {url, username?, password?}`. A missing or null `url` (Prowlarr sends all-null fields when no
  * proxy is configured) or an empty object means "no explicit proxy".
  */
@@ -169,6 +203,7 @@ export function parseCommand(input: unknown): Command {
   }
   const waitInSeconds = number(body.waitInSeconds, "'waitInSeconds'") ?? 0;
   const ttlMinutes = number(body.session_ttl_minutes, "'session_ttl_minutes'") ?? 0;
+  const strict = strictCompat();
   return {
     cmd,
     session: sessionId(body),
@@ -179,7 +214,8 @@ export function parseCommand(input: unknown): Command {
     nav: {
       url: url.href,
       postData,
-      cookies: cookies(body.cookies, url),
+      cookies: strict ? [] : cookies(body.cookies, url),
+      ...(strict && { seleniumCookies: seleniumCookies(body.cookies), strict }),
       returnOnlyCookies: bool(body, "returnOnlyCookies"),
       returnScreenshot: bool(body, "returnScreenshot"),
       disableMedia: bool(body, "disableMedia", config.disableMedia),

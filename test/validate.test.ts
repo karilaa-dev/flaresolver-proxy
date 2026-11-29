@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { loadConfig, proxySettings } from "../src/config";
+import { config, loadConfig, proxySettings } from "../src/config";
+import { pythonUnquote, upstreamFormFields, upstreamFormPage } from "../src/compat";
 import { BadRequest, parseCommand } from "../src/validate";
 
 const bad = (body: unknown, match: RegExp) => {
@@ -163,5 +164,64 @@ describe("config", () => {
   test("proxySettings keeps only scheme and host", () => {
     expect(proxySettings("http://proxy:3128/ignored")).toEqual({ server: "http://proxy:3128" });
     expect(proxySettings("http://proxy:3128", "u")).toEqual({ server: "http://proxy:3128", username: "u", password: "" });
+  });
+});
+
+describe("strict compatibility parsing", () => {
+  const strictly = <T>(run: () => T) => {
+    const saved = config.strictCompat;
+    config.strictCompat = true;
+    try {
+      return run();
+    } finally {
+      config.strictCompat = saved;
+    }
+  };
+
+  test("default mode is unchanged and not strict", () => {
+    const c = nav({ cookies: [{ name: "a", value: "1" }] });
+    expect(c.nav.strict).toBeUndefined();
+    expect(c.nav.seleniumCookies).toBeUndefined();
+    expect(c.nav.cookies).toHaveLength(1);
+  });
+
+  test("cookies are kept as Selenium add_cookie inputs; only expiry sets a lifetime", () => strictly(() => {
+    const c = nav({
+      cookies: [
+        { name: "a", value: "1" },
+        { name: "b", value: "2", domain: ".example.com", path: "/x", secure: "true", httpOnly: 1, sameSite: "lax", expiry: "1900000000" },
+        { name: "c", value: "3", expires: 1900000000, size: 9, session: false, domain: "", path: "" },
+      ],
+    }).nav;
+    expect(c.strict).toBe(true);
+    expect(c.cookies).toEqual([]);
+    expect(c.seleniumCookies).toEqual([
+      { name: "a", value: "1" },
+      { name: "b", value: "2", domain: ".example.com", path: "/x", secure: true, httpOnly: true, sameSite: "Lax", expiry: 1900000000 },
+      { name: "c", value: "3" },
+    ]);
+    expect(() => nav({ cookies: [{ value: "1" }] })).toThrow(/name/);
+    expect(() => nav({ cookies: [{ name: "x", value: "1", domain: 5 }] })).toThrow(/domain/);
+    expect(() => nav({ cookies: [{ name: "x", value: "1", sameSite: "sometimes" }] })).toThrow(/sameSite/);
+  }));
+});
+
+describe("upstream request.post form", () => {
+  test("Python unquote semantics", () => {
+    expect(pythonUnquote("a+b%20c%zz%4%E2%82%AC%FF")).toBe("a+b c%zz%4€�");
+  });
+
+  test("fields: leading ?, split on first =, no + to space, submit skipped, blank pairs kept", () => {
+    expect(upstreamFormFields("?a=1&b=two+words&submit=go&c=x=y&d&&e=%26")).toEqual([
+      ["a", "1"], ["b", "two+words"], ["c", "x=y"], ["d", ""], ["", ""], ["e", "&"],
+    ]);
+    expect(upstreamFormFields("")).toEqual([["", ""]]);
+    expect(upstreamFormFields("?")).toEqual([["", ""]]);
+  });
+
+  test("the form page is upstream's markup, without the unescaped action", () => {
+    expect(decodeURIComponent(upstreamFormPage('q=a"b'))).toBe(
+      'data:text/html;charset=utf-8,<!DOCTYPE html><html><body><form id="hackForm" method="POST">'
+      + '<input type="text" name="q" value="a&quot;b"><br></form></body></html>');
   });
 });

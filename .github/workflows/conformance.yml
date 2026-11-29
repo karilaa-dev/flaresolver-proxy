@@ -1,0 +1,54 @@
+name: Conformance
+
+# Paired comparison with the pinned upstream FlareSolverr v3.5.2 image (scripts/conformance.sh).
+# Both services load only fixtures served by the runner itself; no third-party site is contacted.
+# Chrome for the adapter is the pinned headless-shell image, the adapter runs in strict mode.
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      strict:
+        description: Also compare strict-compatibility fields (messages, status, headers, field sets)
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: conformance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  conformance:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: avrea-ubuntu-latest-2-vcpu
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.3
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Paired conformance suite
+        env:
+          CONFORMANCE_CHROME: container
+          CONFORMANCE_STRICT: ${{ (github.event_name != 'workflow_dispatch' || inputs.strict) && '1' || '0' }}
+          CONFORMANCE_REPORT: ${{ runner.temp }}/conformance-report.json
+        run: scripts/conformance.sh
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conformance-report
+          path: ${{ runner.temp }}/conformance-report.json
+          if-no-files-found: ignore
+          retention-days: 14
