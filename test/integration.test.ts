@@ -59,6 +59,9 @@ describe.skipIf(!enabled)("integration", () => {
   let disconnect: () => Promise<void>;
   let before: Target[];
   let navigationStarted: (() => void) | undefined;
+  /** Every fixture request: method, path+query, Cookie header and body. */
+  const hits: Array<{ method: string; path: string; cookie: string | null; body: string }> = [];
+  const hitsFor = (prefix: string) => hits.filter(h => h.path.startsWith(prefix));
   const plainProxy = proxyFixture("plain");
   const authProxy = proxyFixture("auth", "fixture-user:fixture-pass");
   let plainUrl: string;
@@ -75,6 +78,9 @@ describe.skipIf(!enabled)("integration", () => {
       port: 0,
       async fetch(req) {
         const url = new URL(req.url);
+        const body = req.method === "POST" ? await req.text() : "";
+        hits.push({ method: req.method, path: url.pathname + url.search, cookie: req.headers.get("cookie"), body });
+        const cf = { server: "cloudflare", "cf-ray": "8f00000000000000-AMS" };
         const html = (body: string, init: ResponseInit = {}) =>
           new Response(`<!doctype html><html><head><title>t</title></head><body>${body}</body></html>`,
             { ...init, headers: { "content-type": "text/html", ...(init.headers as object) } });
@@ -84,7 +90,59 @@ describe.skipIf(!enabled)("integration", () => {
           case "/redirect":
             return new Response(null, { status: 302, headers: { location: "/page" } });
           case "/post":
-            return html(`<pre>${req.method} ${await req.text()}</pre><p id="origin">origin=${req.headers.get("origin")}</p>`);
+            return html(`<pre>${req.method} ${body}</pre><p id="origin">origin=${req.headers.get("origin")}</p>`);
+          case "/post-redirect":
+            return new Response(null, { status: 303, headers: { location: "/page" } });
+          case "/storage":
+            return html(`<p id="n"></p><script>sessionStorage.n = String(Number(sessionStorage.n || 0) + 1);
+              document.getElementById("n").textContent = "visits=" + sessionStorage.n;</script>`);
+          case "/env":
+            return html(`<p id="env"></p><script>document.getElementById("env").textContent =
+              [navigator.language, Intl.DateTimeFormat().resolvedOptions().timeZone].join("|");</script>`
+              + `<p id="al">${req.headers.get("accept-language")}</p>`);
+          case "/media-ext":
+            return html('<img src="/m/a.png"><img src="/m/b.PNG"><link rel="stylesheet" href="/m/c.css"><img src="/m/d.php">media-ext');
+          case "/cf-page":
+            // A Cloudflare managed challenge without the cf-mitigated header (e.g. stripped by a proxy).
+            return new Response(`<!DOCTYPE html><html lang="en-US"><head><title>Just a moment...</title></head><body>
+              <div id="challenge-error-text">Enable JavaScript and cookies to continue</div>
+              <script>(function(){window._cf_chl_opt = {cvId: '3', cZone: 'example', cType: 'managed'};
+              var cpo = document.createElement('script'); cpo.src = '/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1?ray=8f';
+              document.getElementsByTagName('head')[0].appendChild(cpo);}());</script></body></html>`,
+              { status: 403, headers: { "content-type": "text/html", ...cf } });
+          case "/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1":
+            return new Response("/* fixture */", { headers: { "content-type": "application/javascript" } });
+          case "/cf-denied":
+            return new Response(`<!DOCTYPE html><html><head><title>Attention Required! | Cloudflare</title></head><body>
+              <div id="cf-wrapper"><div id="cf-error-details" class="cf-error-details-wrapper">
+              <h1 data-translate="block_headline">Sorry, you have been blocked</h1></div></div></body></html>`,
+              { status: 403, headers: { "content-type": "text/html", ...cf } });
+          case "/cf-1020":
+            return new Response(`<!DOCTYPE html><html><head><title>Access denied | ${url.host} used Cloudflare to restrict access</title></head>
+              <body><div id="cf-wrapper"><div id="cf-error-details"><div class="cf-error-title"><h1>
+              <span class="cf-code-label">Error <span>1020</span></span></h1></div></div></div></body></html>`,
+              { status: 403, headers: { "content-type": "text/html", ...cf } });
+          case "/cf-522":
+            // Cloudflare's generic origin error page: branded, but neither a challenge nor a denial.
+            return new Response(`<!DOCTYPE html><html><head><title>${url.host} | 522: Connection timed out</title></head>
+              <body><div id="cf-wrapper"><div id="cf-error-details"><h1>Connection timed out</h1></div></div></body></html>`,
+              { status: 522, headers: { "content-type": "text/html", ...cf } });
+          case "/turnstile-widget":
+            // An ordinary login form with an embedded Turnstile widget and Cloudflare's JSD beacon.
+            return new Response(`<!DOCTYPE html><html><head><title>Just a moment...</title>
+              <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async></script></head><body>
+              <form><div class="cf-turnstile" data-sitekey="x"></div><input name="cf-turnstile-response" type="hidden"></form>
+              <script>var s = document.createElement('script'); s.src = '/cdn-cgi/challenge-platform/scripts/jsd/main.js';</script>
+              Please verify you are human. Cloudflare challenge. Access denied.</body></html>`,
+              { status: 403, headers: { "content-type": "text/html", ...cf } });
+          case "/ddos-guard":
+            return new Response(`<!DOCTYPE html><html><head><title>DDoS-Guard</title></head><body>
+              <script src="/.well-known/ddos-guard/check?context=free_splash"></script>Checking your browser</body></html>`,
+              { status: 403, headers: { "content-type": "text/html", server: "ddos-guard" } });
+          case "/ddos-guard-word":
+            return html("<p>Protected by DDoS-Guard</p>", { headers: { server: "ddos-guard" } });
+          case "/leave-http":
+            return html('<script>setTimeout(() => location.replace("about:blank"), 50)</script>');
           case "/history-start":
             return html('<script>setTimeout(() => location.href = "/history-next", 50)</script>');
           case "/history-next":
@@ -118,6 +176,8 @@ describe.skipIf(!enabled)("integration", () => {
             return html(`<meta http-equiv="refresh" content="0;url=/page">refreshing`);
           case "/popup":
             return html('<script>window.open("/child")</script>');
+          case "/hash":
+            return html(`doc ${hits.filter(h => h.path === "/hash").length}`, { headers: { "x-hash-doc": String(hits.filter(h => h.path === "/hash").length) } });
           case "/slow":
             navigationStarted?.();
             await Bun.sleep(8000);
@@ -216,6 +276,13 @@ describe.skipIf(!enabled)("integration", () => {
   test("waitInSeconds reports the page after its own navigation", async () => {
     const { body } = await v1({ cmd: "request.get", url: `${base}/refresh`, waitInSeconds: 1 });
     expect(body.solution.url).toBe(`${base}/page`);
+  });
+
+  test("a new document without an HTTP response cannot inherit the old document's headers", async () => {
+    const { http, body } = await v1({ cmd: "request.get", url: `${base}/leave-http`, waitInSeconds: 0.4 });
+    expect(http).toBe(500);
+    expect(body.solution).toBeUndefined();
+    expect(body.message).toContain("no document response");
   });
 
   test("history updates keep the latest committed document's response", async () => {
@@ -515,6 +582,261 @@ describe.skipIf(!enabled)("integration", () => {
         await v1({ cmd: "sessions.destroy", session });
       }
     });
+  });
+
+  describe("session tabs", () => {
+    test("a named session keeps one tab, so sessionStorage persists; one-off requests are isolated", async () => {
+      const session = `tab-${crypto.randomUUID()}`;
+      const visits = (body: any) => /visits=(\d+)/.exec(body.solution?.response ?? "")?.[1];
+      try {
+        expect(visits((await v1({ cmd: "request.get", session, url: `${base}/storage` })).body)).toBe("1");
+        await v1({ cmd: "request.get", session, url: `${base}/page` });
+        expect(visits((await v1({ cmd: "request.get", session, url: `${base}/storage` })).body)).toBe("2");
+        expect(visits((await v1({ cmd: "request.get", url: `${base}/storage` })).body)).toBe("1");
+        expect(visits((await v1({ cmd: "request.get", url: `${base}/storage` })).body)).toBe("1");
+        // A POST from the session tab starts on an opaque page, but the tab (and its storage) survives.
+        expect((await v1({ cmd: "request.post", session, url: `${base}/post`, postData: "a=1" })).body.solution.response).toContain("origin=null");
+        expect(visits((await v1({ cmd: "request.get", session, url: `${base}/storage` })).body)).toBe("3");
+        // The tab is the session's only page, and it stays open between requests.
+        expect((await pageTargets()).filter(t => t.url === `${base}/storage`)).toHaveLength(1);
+      } finally {
+        await v1({ cmd: "sessions.destroy", session });
+      }
+      expect((await pageTargets()).some(t => t.url === `${base}/storage`)).toBe(false);
+    });
+
+    test("a fragment-only change still loads and reports a new document", async () => {
+      const session = `hash-${crypto.randomUUID()}`;
+      try {
+        const first = await v1({ cmd: "request.get", session, url: `${base}/hash` });
+        const second = await v1({ cmd: "request.get", session, url: `${base}/hash#part` });
+        expect(second.body.status).toBe("ok");
+        expect(second.body.solution.url).toBe(`${base}/hash#part`);
+        expect(Number(second.body.solution.headers["x-hash-doc"])).toBe(Number(first.body.solution.headers["x-hash-doc"]) + 1);
+        const third = await v1({ cmd: "request.get", session, url: `${base}/hash#part` });
+        expect(Number(third.body.solution.headers["x-hash-doc"])).toBe(Number(second.body.solution.headers["x-hash-doc"]) + 1);
+      } finally {
+        await v1({ cmd: "sessions.destroy", session });
+      }
+    });
+
+    test("an abandoned session request resets the tab; the session still works and keeps cookies", async () => {
+      const session = `abort-${crypto.randomUUID()}`;
+      try {
+        await v1({ cmd: "request.get", session, url: `${base}/page` });
+        const late = await v1({ cmd: "request.get", session, url: `${base}/slow`, maxTimeout: 1000 });
+        expect(late.body.message).toBe("Error: Timeout after 1.0 seconds.");
+        const next = await v1({ cmd: "request.get", session, url: `${base}/page`, maxTimeout: 5000 });
+        expect(next.body.solution.response).toContain("server=1");
+        // The abandoned tab was closed before the next request ran.
+        expect((await pageTargets()).some(t => t.url === `${base}/slow`)).toBe(false);
+      } finally {
+        await v1({ cmd: "sessions.destroy", session });
+      }
+    });
+  });
+
+  describe("passive verification and denial identification", () => {
+    test("a Cloudflare challenge page without cf-mitigated is a verification error", async () => {
+      for (const session of [undefined, `cfpage-${crypto.randomUUID()}`]) {
+        const { http, body } = await v1({ cmd: "request.get", url: `${base}/cf-page`, ...(session && { session }) });
+        expect(http).toBe(500);
+        expect(body.message).toBe("Error: Site requires verification (Cloudflare challenge page, HTTP 403); this service does not solve challenges.");
+        expect(body.solution).toBeUndefined();
+        if (session) {
+          // The challenge is not left running in the session tab.
+          expect((await pageTargets()).some(t => t.url === `${base}/cf-page`)).toBe(false);
+          expect((await v1({ cmd: "request.get", session, url: `${base}/page` })).body.status).toBe("ok");
+          await v1({ cmd: "sessions.destroy", session });
+        }
+      }
+    });
+
+    test("Cloudflare block pages are denial errors, distinct from verification", async () => {
+      for (const path of ["/cf-denied", "/cf-1020"]) {
+        const { http, body } = await v1({ cmd: "request.get", url: `${base}${path}` });
+        expect(http).toBe(500);
+        expect(body.message).toBe("Error: Access denied by Cloudflare (Cloudflare block page, HTTP 403); this is a block, not a verification challenge.");
+      }
+    });
+
+    test("a DDoS-Guard check page is a verification error", async () => {
+      const { body } = await v1({ cmd: "request.get", url: `${base}/ddos-guard` });
+      expect(body.message).toBe("Error: Site requires verification (DDoS-Guard check page, HTTP 403); this service does not solve challenges.");
+    });
+
+    test("embedded widgets, incidental words and generic errors are returned as received", async () => {
+      for (const [path, status] of [["/turnstile-widget", 403], ["/cf-522", 522], ["/ddos-guard-word", 200], ["/blocked", 403]] as const) {
+        const { http, body } = await v1({ cmd: "request.get", url: `${base}${path}` });
+        expect(http).toBe(200);
+        expect(body.status).toBe("ok");
+        expect(body.message).toBe("Page rendered by Chrome.");
+        expect(body.solution.status).toBe(status);
+      }
+    });
+  });
+
+  test("locale and time zone apply to the adapter's own contexts", async () => {
+    const saved = { locale: config.locale, timezoneId: config.timezoneId };
+    config.locale = "de-DE";
+    config.timezoneId = "Asia/Tokyo";
+    const session = `env-${crypto.randomUUID()}`;
+    try {
+      for (const extra of [{}, { session }]) {
+        const { body } = await v1({ cmd: "request.get", url: `${base}/env`, ...extra });
+        expect(body.solution.response).toContain("de-DE|Asia/Tokyo");
+        expect(body.solution.response).toMatch(/<p id="al">de-DE/);
+      }
+    } finally {
+      Object.assign(config, saved);
+      await v1({ cmd: "sessions.destroy", session });
+    }
+  });
+
+  describe("strict compatibility (FLARESOLVERR_STRICT_COMPAT)", () => {
+    const strictly = async <T>(run: () => Promise<T>) => {
+      const saved = config.strictCompat;
+      config.strictCompat = true;
+      try {
+        return await run();
+      } finally {
+        config.strictCompat = saved;
+      }
+    };
+
+    test("upstream envelope: message, status 200, empty headers, Selenium cookies, page source", () => strictly(async () => {
+      const { http, body } = await v1({ cmd: "request.get", url: `${base}/redirect`, cookies: [{ name: "sent", value: "abc", expires: 1 }] });
+      expect(http).toBe(200);
+      expect(body.message).toBe("Challenge not detected!");
+      const s = body.solution;
+      expect(s.url).toBe(`${base}/page`);
+      expect(s.status).toBe(200);
+      expect(s.headers).toEqual({});
+      expect(s.response).toStartWith("<!DOCTYPE html><html><head><title>t</title></head>");
+      expect(s.turnstile_token).toBeNull();
+      const server = s.cookies.find((c: any) => c.name === "server");
+      expect(Object.keys(server)).toEqual(["domain", "httpOnly", "name", "path", "sameSite", "secure", "value"]);
+      expect(server).toEqual({ domain: fixtureHost, httpOnly: false, name: "server", path: "/", sameSite: "Lax", secure: false, value: "1" });
+      const sent = s.cookies.find((c: any) => c.name === "sent");
+      expect(sent).toEqual({ domain: fixtureHost, httpOnly: false, name: "sent", path: "/", sameSite: "Lax", secure: false, value: "abc" }); // `expires` ignored, as ChromeDriver
+      const persisted = await v1({ cmd: "request.get", url: `${base}/persistent`, returnOnlyCookies: true });
+      expect(persisted.body.solution.headers).toBeUndefined();
+      expect(persisted.body.solution.response).toBeUndefined();
+      expect(Object.keys(persisted.body.solution.cookies[0])).toEqual(["domain", "expiry", "httpOnly", "name", "path", "sameSite", "secure", "value"]);
+      expect(Number.isInteger(persisted.body.solution.cookies[0].expiry)).toBe(true);
+    }));
+
+    test("cookies are set after the first navigation (on the redirected page) and the page loads again", () => strictly(async () => {
+      hits.length = 0;
+      await v1({ cmd: "request.get", url: `${base}/redirect?strict-cookies`, cookies: [{ name: "late", value: "1" }] });
+      expect(hits.filter(h => h.path === "/redirect?strict-cookies" || h.path === "/page").map(h => [h.path, h.cookie?.includes("late=1") ?? false]))
+        .toEqual([["/redirect?strict-cookies", false], ["/page", false], ["/redirect?strict-cookies", true], ["/page", true]]);
+      hits.length = 0;
+      const posted = await v1({ cmd: "request.post", url: `${base}/post`, postData: "a=1", cookies: [{ name: "p", value: "2" }] });
+      expect(hits.filter(h => h.path === "/post").map(h => h.cookie?.includes("p=2") ?? false)).toEqual([false, true]);
+      expect(posted.body.solution.cookies.map((c: any) => c.name)).toEqual(["p"]);
+      // ChromeDriver rejects a cookie for another domain.
+      const foreign = await v1({ cmd: "request.get", url: `${base}/page`, cookies: [{ name: "x", value: "1", domain: "other.invalid" }] });
+      expect(foreign.http).toBe(500);
+      expect(foreign.body.message).toBe("Error: Error solving the challenge. invalid cookie domain 'other.invalid'");
+    }));
+
+    test("quotes remain part of a submitted form field name", () => strictly(async () => {
+      const name = 'a" title="b';
+      hits.length = 0;
+      const result = await v1({ cmd: "request.post", url: `${base}/post`, postData: encodeURIComponent(name) + "=value&setAttribute=ok" });
+      expect(result.http).toBe(200);
+      const fields = new URLSearchParams(hits.find(h => h.path === "/post")?.body);
+      expect(fields.get(name)).toBe("value");
+      expect(fields.get("setAttribute")).toBe("ok");
+    }));
+
+    test("request.post uses upstream's form parsing, including blank and redirected submissions", () => strictly(async () => {
+      hits.length = 0;
+      await v1({ cmd: "request.post", url: `${base}/post`, postData: "?a=1&b=two+words&submit=go&c=%26amp%3B&d=l1%0Al2&e&&f=%E2%82%AC" });
+      await v1({ cmd: "request.post", url: `${base}/post`, postData: "" });
+      const redirected = await v1({ cmd: "request.post", url: `${base}/post-redirect`, postData: "x=1" });
+      expect(hits.filter(h => h.path === "/post").map(h => [h.method, h.body])).toEqual([
+        ["POST", "a=1&b=two%2Bwords&c=%26&d=l1l2&e=&f=%E2%82%AC"],
+        ["POST", ""],
+      ]);
+      expect(hitsFor("/post-redirect").map(h => [h.method, h.body])).toEqual([["POST", "x=1"]]);
+      expect(redirected.body.solution.url).toBe(`${base}/page`);
+    }));
+
+    test("disableMedia blocks by upstream's URL extension list", () => strictly(async () => {
+      hits.length = 0;
+      const { body } = await v1({ cmd: "request.get", url: `${base}/media-ext`, disableMedia: true });
+      expect(body.solution.response).toContain("media-ext");
+      await Bun.sleep(300);
+      expect(hitsFor("/m/").map(h => h.path).sort()).toEqual(["/m/d.php"]);
+      // Chrome applies Network.setBlockedURLs to subresources, not to the page's own document (upstream too).
+      expect((await v1({ cmd: "request.get", url: `${base}/m/a.png`, disableMedia: true })).body.solution.status).toBe(200);
+      hits.length = 0;
+      // The block list ends with the request.
+      await v1({ cmd: "request.get", url: `${base}/media-ext` });
+      await Bun.sleep(300);
+      expect(hitsFor("/m/").map(h => h.path).sort()).toEqual(["/m/a.png", "/m/b.PNG", "/m/c.css", "/m/d.php"]);
+    }));
+
+    test("errors use upstream's prefix; a Cloudflare denial uses upstream's text", () => strictly(async () => {
+      expect((await v1({ cmd: "request.get", url: `${base}/slow`, maxTimeout: 1500 })).body.message)
+        .toBe("Error: Error solving the challenge. Timeout after 1.5 seconds.");
+      expect((await v1({ cmd: "request.get", url: `${base}/cf-denied` })).body.message)
+        .toBe("Error: Error solving the challenge. Cloudflare has blocked this request. Probably your IP is banned for this site, check in your web browser.");
+      expect((await v1({ cmd: "request.get", url: `${base}/cf-challenge` })).body.message)
+        .toBe("Error: Error solving the challenge. Site requires verification (Cloudflare challenge, cf-mitigated: challenge); this service does not solve challenges.");
+      expect((await v1({ cmd: "request.get", url: "file:///x" })).body.message).not.toContain("solving");
+    }));
+
+    test("implicit and TTL session creation use no proxy, as upstream; sessions.create uses PROXY_URL", () => strictly(async () => {
+      const via = (body: any) => /<p id="via">([^<]*)<\/p>/.exec(body.solution?.response ?? "")?.[1];
+      const saved = config.defaultProxy;
+      config.defaultProxy = { server: plainUrl };
+      const implicit = `strict-implicit-${crypto.randomUUID()}`;
+      const created = `strict-created-${crypto.randomUUID()}`;
+      try {
+        const first = await v1({ cmd: "request.get", session: implicit, url: `${base}/page`, proxy: { url: authUrl, username: "fixture-user", password: "fixture-pass" } });
+        expect(first.body.solution.response).toContain('<p id="cookie">');
+        expect(via(first.body)).toBeUndefined();
+        await v1({ cmd: "sessions.create", session: created });
+        expect(via((await v1({ cmd: "request.get", session: created, url: "http://via-proxy.test/strict" })).body)).toStartWith("plain ");
+        await Bun.sleep(20);
+        const rotated = await v1({ cmd: "request.get", session: created, url: `${base}/page`, session_ttl_minutes: 0.0001 });
+        expect(via(rotated.body)).toBeUndefined();
+        expect(rotated.body.solution.response).toContain('<p id="cookie">');
+        // One-off requests still take PROXY_URL.
+        expect(via((await v1({ cmd: "request.get", url: "http://via-proxy.test/strict-oneoff" })).body)).toStartWith("plain ");
+      } finally {
+        config.defaultProxy = saved;
+        await v1({ cmd: "sessions.destroy", session: implicit });
+        await v1({ cmd: "sessions.destroy", session: created });
+      }
+    }));
+
+    test("a disconnected client releases a strict session for the next request", () => strictly(async () => {
+      const api = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handle });
+      const session = `strict-cancel-${crypto.randomUUID()}`;
+      const cancel = new AbortController();
+      const started = Promise.withResolvers<void>();
+      navigationStarted = started.resolve;
+      try {
+        const request = fetch(new URL("/v1", api.url), {
+          method: "POST", signal: cancel.signal, headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ cmd: "request.post", session, url: `${base}/slow`, postData: "a=1" }),
+        });
+        await started.promise;
+        cancel.abort();
+        await expect(request).rejects.toThrow();
+        const next = await v1({ cmd: "request.get", session, url: `${base}/page`, maxTimeout: 3000 });
+        expect(next.body.message).toBe("Challenge not detected!");
+      } finally {
+        navigationStarted = undefined;
+        cancel.abort();
+        await api.stop(true);
+        await v1({ cmd: "sessions.destroy", session });
+      }
+    }));
   });
 
   test("dropped CDP connection forgets sessions and reconnects", async () => {

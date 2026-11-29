@@ -5,8 +5,10 @@
   "type": "module",
   "scripts": {
     "start": "bun run src/server.ts",
-    "test": "bun test test/validate.test.ts test/server.test.ts",
+    "test": "bun test ./test/validate.test.ts ./test/server.test.ts ./test/settings.test.ts ./test/metrics.test.ts",
     "test:integration": "INTEGRATION=1 bun test --timeout 30000 test/",
+    "test:conformance": "scripts/conformance.sh",
+    "test:image": "scripts/smoke-image.sh",
     "typecheck": "tsc -p ."
   },
   "dependencies": {

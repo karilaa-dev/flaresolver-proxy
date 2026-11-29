@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import pkg from "../package.json" with { type: "json" };
 
 type Env = Record<string, string | undefined>;
@@ -15,6 +16,66 @@ function flag(env: Env, name: string, fallback = false) {
   const raw = env[name];
   if (raw === undefined || raw === "") return fallback;
   return raw.toLowerCase() === "true";
+}
+
+/** Strict boolean for this adapter's own flags: "true" or "false" (any case); anything else is an error. */
+function strictFlag(env: Env, name: string, fallback = false) {
+  const raw = env[name]?.trim().toLowerCase();
+  if (raw === undefined || raw === "") return fallback;
+  if (raw === "true") return true;
+  if (raw === "false") return false;
+  throw new Error(`${name} must be 'true' or 'false'.`);
+}
+
+/**
+ * Turn a POSIX locale (LANG=en_US.UTF-8, de_DE@euro, en_GB) into a BCP 47 tag (en-US) for Chrome.
+ * C, POSIX and unparsable values mean "no locale": Chrome keeps its own default.
+ */
+export function normalizeLocale(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const base = raw.trim().split(":")[0].split("@")[0].split(".")[0];
+  if (!base || base === "C" || base === "POSIX") return undefined;
+  try {
+    return Intl.getCanonicalLocales(base.replace(/_/g, "-"))[0];
+  } catch {
+    return undefined;
+  }
+}
+
+/** Validate an IANA time zone (TZ=Europe/London, :Europe/London, /usr/share/zoneinfo/Europe/London). */
+export function normalizeTimezone(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  let id = raw.trim().replace(/^:/, "");
+  const zoneinfo = id.indexOf("zoneinfo/");
+  if (id.startsWith("/") && zoneinfo >= 0) id = id.slice(zoneinfo + "zoneinfo/".length);
+  if (!id) return undefined;
+  try {
+    return new Intl.DateTimeFormat("en-US", { timeZone: id }).resolvedOptions().timeZone;
+  } catch {
+    return undefined;
+  }
+}
+
+function testUrl(env: Env) {
+  const raw = env.TEST_URL?.trim();
+  if (!raw) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error("TEST_URL is not a valid URL; include the scheme, e.g. https://www.google.com.");
+  }
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+    throw new Error("TEST_URL must be an http:// or https:// URL.");
+  }
+  return parsed.href;
+}
+
+/** Upstream's LOG_FILE, resolved against the working directory. Empty or "none" disables it. */
+function logFile(env: Env) {
+  const raw = env.LOG_FILE?.trim();
+  if (!raw || raw.toLowerCase() === "none") return undefined;
+  return resolve(raw);
 }
 
 export interface ProxySettings { server: string; username?: string; password?: string }
@@ -52,6 +113,22 @@ export function loadConfig(env: Env = process.env) {
   }
   const proxyUrl = env.PROXY_URL || undefined;
   const host = env.HOST || "127.0.0.1";
+  // Non-fatal notes, logged once at startup (the logger depends on this config).
+  const warnings: string[] = [];
+  const locale = normalizeLocale(env.LANG);
+  if (env.LANG && !locale && !/^(C|POSIX)([.@]|$)/.test(env.LANG.trim())) {
+    warnings.push(`LANG=${JSON.stringify(env.LANG)} is not a recognizable locale; Chrome's default language is used.`);
+  }
+  const timezoneId = normalizeTimezone(env.TZ);
+  if (env.TZ?.trim() && !timezoneId) {
+    warnings.push(`TZ=${JSON.stringify(env.TZ)} is not a valid IANA time zone (e.g. Europe/London); Chrome's default time zone is used.`);
+  }
+  if (env.BROWSER_WAIT_TIMEOUT?.trim()) {
+    warnings.push("BROWSER_WAIT_TIMEOUT has no effect: upstream uses it only while waiting for challenges, which this service never does.");
+  }
+  if (env.HEADLESS?.trim() && env.HEADLESS.trim().toLowerCase() !== "true") {
+    warnings.push("HEADLESS has no effect: Chrome is launched and owned by Karakeep, not by this service.");
+  }
   return {
     host,
     port: int(env, "PORT", 8191, 0),
@@ -72,9 +149,21 @@ export function loadConfig(env: Env = process.env) {
     prometheusEnabled: flag(env, "PROMETHEUS_ENABLED"),
     prometheusPort: int(env, "PROMETHEUS_PORT", 8192, 0),
     prometheusHost: env.PROMETHEUS_HOST || host,
+    logFile: logFile(env),
+    // Adapter settings.
+    /** FLARESOLVERR_STRICT_COMPAT: opt in to upstream-exact behavior where the adapter otherwise differs. */
+    strictCompat: strictFlag(env, "FLARESOLVERR_STRICT_COMPAT"),
+    /** BCP 47 tag from LANG (upstream passes LANG to Chrome as --accept-lang); undefined keeps Chrome's default. */
+    locale,
+    /** Validated IANA zone from TZ; undefined keeps Chrome's default. */
+    timezoneId,
+    /** TEST_URL: optional startup self-test, one ordinary navigation in an isolated context. */
+    testUrl: testUrl(env),
+    warnings,
   };
 }
 
+export type Config = ReturnType<typeof loadConfig>;
 export const config = loadConfig();
 
 /** The FlareSolverr release whose v1 API this adapter targets. Reported as `version` so clients can parse it. */

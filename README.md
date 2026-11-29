@@ -2,12 +2,14 @@
 
 A Bun service that exposes the five FlareSolverr v3.5.2 `/v1` commands using an
 existing Chrome DevTools endpoint, such as the one provided by Karakeep. Applications
-can fetch rendered pages, submit forms, take screenshots, and retain cookies in named
-sessions.
+can fetch rendered pages, submit forms, take screenshots, and keep a tab open across
+requests in a named session. The adapter reports verification and access-denial pages
+as errors. It performs ordinary browser navigation.
 
-If Cloudflare marks the final document with `cf-mitigated: challenge`, the service
-returns a verification error. Other HTTP responses retain their status and content.
-Automatic challenge solving is unsupported. [Compatibility details](#differences-from-flaresolverr-352)
+The default response includes the site's HTTP status and headers. For clients that
+depend on Selenium's exact response fields and request behavior, set
+`FLARESOLVERR_STRICT_COMPAT=true`. Review the cookie and proxy behavior before enabling
+it on an existing deployment. [Compatibility details](#differences-from-flaresolverr-352)
 
 ## Versions
 
@@ -32,6 +34,7 @@ bun run start            # listens on 127.0.0.1:8191
 | `HOST`               | `127.0.0.1`                 | Bind address (upstream defaults to `0.0.0.0`). See [Exposure](#exposure). |
 | `PORT`               | `8191`                      | Listen port, as upstream. |
 | `CHROME_ENDPOINT`    | `http://127.0.0.1:9222` | Chrome remote-debugging endpoint. |
+| `FLARESOLVERR_STRICT_COMPAT` | `false` | Use v3.5.2 response fields, form encoding, cookie navigation and session proxy selection. |
 | `MAX_CONCURRENCY`    | `2`                         | Pages rendered at once; extra requests queue inside their deadline. |
 | `MAX_SESSIONS`       | `10`                        | Named sessions that can exist at once. |
 | `DEFAULT_TIMEOUT_MS` | `60000`                     | Deadline when a request has no `maxTimeout` (or `maxTimeout < 1`). |
@@ -43,16 +46,22 @@ bun run start            # listens on 127.0.0.1:8191
 | `DISABLE_MEDIA`      | `false`                     | Upstream setting. Default for `disableMedia`. Only `true` (any case) enables it. |
 | `LOG_LEVEL`          | `info`                      | Upstream setting. `debug`, `info`, `warning` or `error`. |
 | `LOG_HTML`           | `false`                     | Upstream setting. With `LOG_LEVEL=debug`, log returned HTML. |
+| `LOG_FILE`           | unset                       | Append logs to this file as well as the console. A relative path starts at the service's working directory. In Docker, mount a directory writable by uid 1000 and use a path in it. |
+| `TEST_URL`           | unset                       | Load a configured HTTP(S) URL at startup in an isolated context. Use a URL that Chrome can reach. |
+| `LANG`               | inherited                   | Set the language in adapter-owned contexts. For example, `de_DE.UTF-8` selects `de-DE`. An unset or `C` locale uses the browser default. |
+| `TZ`                 | inherited                   | Set the time zone in adapter-owned contexts, for example `Europe/Berlin`. |
 | `PROMETHEUS_ENABLED` | `false`                     | Upstream setting. Start the [Prometheus exporter](#prometheus-exporter). |
 | `PROMETHEUS_PORT`    | `8192`                      | Upstream setting. Exporter port. |
 | `PROMETHEUS_HOST`    | `HOST`                      | Not upstream (which binds `0.0.0.0`). Exporter bind address. |
 | `CAPTCHA_SOLVER`     | none                        | Upstream setting. Any value other than `none` makes the service **refuse to start**. |
 
-Upstream settings that don't apply to an adapter over someone else's Chrome are ignored:
-`HEADLESS`, `BROWSER_WAIT_TIMEOUT` (challenge waits), `TEST_URL` (startup self-test),
-`LOG_FILE` (use the journal), and `TZ`/`LANG` (they configure the browser upstream
-launches; Karakeep's Chrome keeps its own timezone and language, and no per-context
-emulation is applied).
+Use a stable HTTP endpoint you control for `TEST_URL`. A navigation or connection
+failure stops startup before the API begins listening. With `TEST_URL` unset, the
+API can start while Chrome is offline. Use `/ready` to check the connection.
+
+Karakeep controls Chrome's launch mode. Configure `HEADLESS` on the Chrome container.
+Upstream uses `BROWSER_WAIT_TIMEOUT` for challenge waits. Ordinary adapter requests
+use `maxTimeout` and `waitInSeconds`.
 
 ### Exposure
 
@@ -79,13 +88,17 @@ Edit `WorkingDirectory` and `ExecStart` if yours are somewhere else.
 
 ### Docker
 
-Images are published to `ghcr.io/karilaa-dev/flaresolver-proxy` for `linux/amd64`:
+The image is published to `ghcr.io/karilaa-dev/flaresolver-proxy`.
 
 | Tag | Follows |
 |-----|---------|
 | `main` | Every push to `main`. |
 | `v0.9` (each release's exact tag) | That GitHub Release's tagged commit. |
 | `latest` | Updated together with the exact tag on every published GitHub Release, including prereleases. |
+
+The current branch targets `linux/amd64` and `linux/arm64`. The original `v0.9`
+image is amd64-only and predates strict compatibility and persistent session tabs.
+Select `:main` for those features until the next release.
 
 The image runs Bun as the unprivileged `bun` user (uid 1000) and listens on
 `0.0.0.0:8191` inside the container. It contains no Chrome: point `CHROME_ENDPOINT` at an
@@ -186,8 +199,8 @@ content type is treated as an empty command.
 | `url`                 | string  | Required. `http` or `https` only. |
 | `postData`            | string  | Required for `request.post`, rejected for `request.get`. `application/x-www-form-urlencoded`, submitted as an ordinary form POST. |
 | `maxTimeout`          | number  | Total deadline in ms (numeric strings accepted). Missing or `< 1` means `DEFAULT_TIMEOUT_MS`; above `MAX_TIMEOUT_MS` is clamped. It covers queueing, context creation, navigation, `waitInSeconds` and serialization. The command deadline governs the socket while Chrome is working. |
-| `session`             | string  | Use a named session's cookie jar. Unknown names are created on first use. |
-| `session_ttl_minutes` | number  | If the session is older than this, it is destroyed and recreated (with the same proxy) before the request. |
+| `session`             | string  | Reuse the session's tab, including cookies, local storage and origin-scoped session storage. Unknown names are created on first use. |
+| `session_ttl_minutes` | number  | Replace an older session before navigation. This clears its cookies and tab storage. See [Proxies](#proxies) for routing in each mode. |
 | `proxy`               | object  | `{"url": "...", "username"?: "...", "password"?: "..."}`. See [Proxies](#proxies). |
 | `cookies`             | array   | See [Cookies](#cookies). |
 | `returnOnlyCookies`   | boolean | Leave out `response` and `headers`. |
@@ -256,9 +269,13 @@ if the proxy fails, the request fails (`net::ERR_PROXY_CONNECTION_FAILED`).
   `{"url":null,"username":null,"password":null}`) means "no explicit proxy".
 - Precedence for a request without `session`: the request's `proxy`, else `PROXY_URL`,
   else direct.
-- A session gets its proxy when it is created, from `sessions.create`'s `proxy` or from
+- By default a session gets its proxy when it is created, from `sessions.create`'s `proxy` or from
   the `request.*` call that creates it, else `PROXY_URL`. Later requests on the session
   use that proxy and ignore their own `proxy`. TTL rotation keeps it.
+- **Strict mode** mirrors upstream's implicit creation and TTL replacement. Both go
+  direct, including when `PROXY_URL` is set. For sessions that must stay behind a
+  proxy across expiry, use the default mode. An explicit `sessions.create` can select
+  a proxy in either mode.
 - Loopback hosts (`localhost`, `127.0.0.1`, `[::1]`) bypass the proxy, as with Chrome's
   `--proxy-server`.
 
@@ -280,15 +297,7 @@ unknown id fails with `Error: The session doesn't exist.`
 `headers`, `userAgent`, `returnRawHtml` and `download` were removed in FlareSolverr v2.
 As upstream, they are accepted, logged as a warning and ignored.
 
-#### Unsupported on purpose
-
-- `tabs_till_verify` (upstream's Turnstile clicking and token extraction) is refused
-  with `Error: 'tabs_till_verify' asks for Turnstile CAPTCHA solving, which this service does not do.`
-- `CAPTCHA_SOLVER` stops the service at startup.
-- No challenge solving: success messages are never `Challenge solved!` or
-  `Challenge not detected!`.
-
-#### Cloudflare challenges
+#### Verification and access-denial pages
 
 When the main-frame document that Chrome commits (after redirects, and after any
 `waitInSeconds` wait) was served with `cf-mitigated: challenge`, `request.get` and
@@ -302,11 +311,12 @@ When the main-frame document that Chrome commits (after redirects, and after any
 }
 ```
 
-The HTTP status is `500` and there is no `solution`. The page is only loaded by
-ordinary Chrome rendering: nothing clicks the challenge, waits for it, reads tokens,
-retries, or changes the identity or proxy. Cookies the challenge set stay in a named
-session's context. Other `cf-mitigated` values and responses without the header,
-including plain `403`/`429` pages, are returned as received.
+The HTTP status is `500` with no `solution`. The adapter also checks the final
+document for recognizable Cloudflare verification and access-denial pages and
+DDoS-Guard verification pages. Other DDoS-Guard denials can be returned as ordinary
+HTTP responses. A normal page can contain a verification widget, and many sites use `403`
+or `429` for their own errors. Those alone do not trigger a verification error.
+Automatic challenge solving is outside the adapter's feature set.
 
 ### Prometheus exporter
 
@@ -319,45 +329,45 @@ With `PROMETHEUS_ENABLED=true`, metrics are served on `PROMETHEUS_HOST:PROMETHEU
 
 Every `/v1` call is counted, as upstream. `domain` is the final URL's host, else the
 request URL's host, else `unknown`. `result` follows upstream's mapping of the message:
-errors are `error`, and because this service never reports a challenge outcome,
-successful renders are `unknown` (never `solved` or `not_detected`). prometheus_client's
-default `process_*`/`python_*` metrics are not exported.
+errors are `error`. An ordinary render counts as `unknown` in default mode.
+Strict mode reports `Challenge not detected!` when no known marker was found, which
+counts as `not_detected`.
+Standard `process_*` metrics report CPU time, resident memory and start time for
+the Bun service. Linux also provides virtual memory and open-file counts and limits
+when readable from `/proc`.
 
 ## Differences from FlareSolverr 3.5.2
 
-What this service deliberately or necessarily does differently:
+Set `FLARESOLVERR_STRICT_COMPAT=true` at service startup for clients that depend
+on FlareSolverr v3.5.2's Selenium behavior. The choice applies to all callers.
 
-| Area | Upstream 3.5.2 | This service |
-|------|----------------|--------------|
-| Challenges | Detects Cloudflare/DDoS-Guard pages, waits, clicks verify, extracts Turnstile tokens; raises an error on "Access denied" pages. | Never solved. A document with `cf-mitigated: challenge` is an error ("Site requires verification"); other challenge and block pages are returned as received with `status: "ok"`. `tabs_till_verify` and `CAPTCHA_SOLVER` are refused. |
-| Success `message` | `Challenge solved!` / `Challenge not detected!` | `Page rendered by Chrome.` |
-| Browser | Launches its own undetected-chromedriver Chrome per request/session, strips `Headless` from the UA, sets `--user-agent`, `--accept-lang`, ignores TLS errors. | Uses Karakeep's Chrome as is. Each request/session is an isolated browser context; nothing about Chrome's identity is changed; TLS handling is Chrome's own. |
-| `solution.status` / `headers` | Always `200` and `{}` (Selenium can't read them). | The committed document's real status and response headers. |
-| `solution.cookies` | Selenium shape (`expiry`, no `size`/`session`). | Superset: CDP shape plus `expiry`. |
-| Request cookies | Set after a first navigation, then the page is loaded again. | Set before the only navigation. |
-| `request.post` | Builds a form in a `data:` page; percent-decodes and re-encodes values (`+` stays `+`, values get double-encoded) and drops fields named `submit`. | Form submitted from a blank page (opaque origin, so `Origin: null` like upstream's `data:` page); decoded with standard urlencoded rules; all fields kept. No Origin or SameSite overrides. |
-| `maxTimeout` | Covers navigation and waits, not browser start-up; no upper bound. | Covers the whole request, including queueing and context setup; capped at the runtime timer limit (about 24.8 days) or a configured lower limit. |
-| `disableMedia` | Blocks by URL extension (images, CSS, fonts). | Blocks by resource type (images, media, fonts, stylesheets). |
-| URLs | Anything Chrome opens. | `http` and `https` only. |
-| Session storage | One browser per named session. | Accepts string IDs and limits concurrent sessions to `MAX_SESSIONS`. |
-| Session proxy | A session created implicitly by `request.get`, or recreated by TTL, gets **no** proxy (not even `PROXY_URL`). | It gets the request's proxy or `PROXY_URL`, and TTL rotation keeps it. |
-| Proxy auth | Through a generated Chrome extension, only when `url`, `username` and `password` are all present. | Playwright's proxy credentials (answers the 407). No SOCKS auth, as in Chrome. |
-| Proxy URL form | Passed to Chrome as is. | Scheme required; embedded credentials rejected; loopback bypasses the proxy. |
-| `/health` | Liveness. | Liveness; readiness is `/ready`. |
-| Concurrency | One browser per request, unbounded. | `MAX_CONCURRENCY` pages at once; the rest queue inside their deadline. |
-| `HOST` default | `0.0.0.0` | `127.0.0.1` |
-| Logging | Logs full request bodies (including proxy passwords). | Logs command, host, status and duration; never proxy credentials or request cookies (page HTML only with `LOG_HTML` at debug). |
+| Behavior | Default | Strict compatibility |
+|----------|---------|----------------------|
+| Successful solution | Committed document's real status and headers | `200` and `{}`, as reported by v3.5.2 |
+| Response cookies | Chrome fields plus Selenium's integer `expiry` | Selenium cookie fields, with `expiry` only for persistent cookies |
+| Input cookie lifetime | `expiry` or `expires` | Selenium's `expiry` in whole seconds |
+| Requests with input cookies | Install cookies before navigation | Navigate first, install cookies, then navigate again. **A POST with input cookies can submit the form twice.** |
+| Form encoding | Standard URL-encoded fields, including a field named `submit` | Upstream's percent encoding, literal-plus handling, and omission of fields named `submit` |
+| Session created by a request | Request proxy or `PROXY_URL` | Direct connection |
+| Session replaced on TTL expiry | Retains the session proxy | Direct connection |
+| `disableMedia` | Matches resource types such as images and stylesheets | Uses upstream's image, stylesheet and font URL patterns |
+
+Both modes restrict navigation targets to HTTP(S), apply the configured session
+and concurrency limits, and include queueing in the request deadline. Chrome's
+launch flags, TLS settings and user agent belong to Karakeep. Verification errors
+take precedence over successful-response formatting. `turnstile_token` stays
+`null` and requests for `tabs_till_verify` return an error.
 
 ## How it treats Karakeep's Chrome
 
 - It connects with `connectOverCDP(..., { noDefaults: true })`, so Karakeep's default
   context and tabs get no emulation overrides.
-- Every request runs in its own browser context, which is an isolated, incognito-like
-  cookie jar with its own proxy setting:
+- Browser contexts isolate cookies, tabs and proxy settings.
   - Without `session`, the context is temporary and closed when the request ends,
     including on error or timeout.
-  - With `session`, the context lives until it is destroyed, rotated, or the service
-    stops.
+  - With `session`, normal requests reuse one tab in the context. This retains
+    `sessionStorage` for a site between requests. Destroying or replacing the
+    session closes that tab and clears its storage.
 - Playwright attaches its debugger to Chrome targets, including existing pages. The
   adapter creates, navigates and closes pages only in its own contexts, and closes any
   extra tab (popup) a page opens in one of those contexts.
@@ -367,6 +377,7 @@ What this service deliberately or necessarily does differently:
 - On `SIGTERM`/`SIGINT`, the service closes its own contexts and then closes only the
   WebSocket. Chrome keeps running.
 - When a deadline passes or the HTTP client disconnects, the in-flight page is closed.
+  The next request in that session opens a fresh tab with the session's existing cookies.
 
 ## Tests
 
@@ -374,6 +385,7 @@ What this service deliberately or necessarily does differently:
 bun run typecheck
 bun run test                                       # unit tests, no Chrome needed
 FIXTURE_HOST=127.0.0.1 bun run test:integration # for Chrome running on this same host
+CONFORMANCE_CHROME=container bun run test:conformance
 ```
 
 The integration suite starts temporary fixtures on `FIXTURE_HOST`, an address of this
@@ -387,3 +399,10 @@ with `waitInSeconds`, screenshots, `disableMedia` with deadlines, a deadline lon
 than the HTTP server's idle timeout, sessions and TTL, per-request/session/`PROXY_URL`
 proxy precedence, CDP reconnects, and the check that Chrome's page targets are
 unchanged afterwards.
+
+The conformance command starts a pinned Chrome for the adapter and runs it side by
+side with the upstream FlareSolverr v3.5.2 Docker image. Both receive the same
+requests for a temporary HTTP fixture. To compare through an existing Chrome, set
+`CHROME_ENDPOINT` and `FIXTURE_HOST` instead of `CONFORMANCE_CHROME`. The fixture
+address must be reachable from both browsers. Set `CONFORMANCE_REPORT` to keep a
+JSON record of the comparison.

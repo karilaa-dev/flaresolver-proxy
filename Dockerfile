@@ -1,16 +1,25 @@
 # syntax=docker/dockerfile:1
 # Bun 1.4.3 wrote bun.lock and runs the test suite locally; keep the image on the same runtime.
-# Digest: multi-arch index for oven/bun:1.4.3-slim (Debian trixie). Bump tag and digest together.
+# Digest: multi-arch index for oven/bun:1.4.3-slim (Debian trixie; linux/amd64 and linux/arm64).
+# Bump tag and digest together.
 ARG BUN_IMAGE=oven/bun:1.4.3-slim@sha256:14a223fa35747ec728bce300ef85888bc5f7958164d15bbba6a54b22b52a3288
+#
+# Multi-platform: every RUN executes on the build machine's platform ($BUILDPLATFORM), so an
+# arm64 image builds on an amd64 runner without emulation. This is sound because the production
+# dependency (playwright-core) is pure JavaScript and installed with --ignore-scripts; only the
+# runtime stage is per-$TARGETPLATFORM, and it only copies files onto that platform's Bun image.
 
 # --- Production dependencies only -------------------------------------------------------
-FROM ${BUN_IMAGE} AS deps
+FROM --platform=$BUILDPLATFORM ${BUN_IMAGE} AS deps
 WORKDIR /app
 COPY package.json bun.lock ./
-RUN bun install --frozen-lockfile --production --ignore-scripts
+RUN bun install --frozen-lockfile --production --ignore-scripts \
+ # Guard the cross-platform copy above: fail if a native addon ever enters production deps.
+ && if find node_modules -name '*.node' | grep -q .; then \
+      echo 'native addon in production node_modules; build deps per target platform' >&2; exit 1; fi
 
 # --- Typecheck and unit tests (no Chrome needed). CI builds this target before pushing. ---
-FROM ${BUN_IMAGE} AS test
+FROM --platform=$BUILDPLATFORM ${BUN_IMAGE} AS test
 WORKDIR /app
 COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile --ignore-scripts

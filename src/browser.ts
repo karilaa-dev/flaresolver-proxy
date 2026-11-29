@@ -1,6 +1,15 @@
-import { chromium, type Browser, type BrowserContext, type Page, type Response } from "playwright-core";
+import {
+  chromium, type Browser, type BrowserContext, type CDPSession, type Page, type Response,
+} from "playwright-core";
 import { config, MAX_DEADLINE_MS, type ProxySettings } from "./config";
+import {
+  AccessDenied, chromedriverPageSource, classifyBlock, collectSignals, contextEmulation, isCloudflareChallenge,
+  seleniumCookie, upstreamBlockedUrls, upstreamFormPage, VerificationRequired,
+  type CdpCookie, type SeleniumCookieInput,
+} from "./compat";
 import { log } from "./log";
+
+export { AccessDenied, isCloudflareChallenge, VerificationRequired } from "./compat";
 
 /**
  * Chrome is owned by Karakeep. This module only ever creates its own isolated
@@ -40,6 +49,17 @@ export async function browserInfo(signal?: AbortSignal) {
     signal?.removeEventListener("abort", detach);
     await detach();
   }
+}
+
+/** Settle with `work`, or reject as soon as `signal` aborts. A late rejection of `work` is swallowed. */
+export function abortable<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
+  work.catch(() => {});
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+  });
 }
 
 /* ---------- concurrency ---------- */
@@ -84,6 +104,7 @@ const sessions = new Map<string, SessionEntry>();
 const queues = new Map<string, Promise<void>>();
 
 export const sessionIds = () => Array.from(sessions.keys());
+export const sessionProxy = (id: string) => sessions.get(id)?.proxy;
 let pendingCreations = 0;
 
 /** Order navigation and TTL rotation for the same cookie jar. */
@@ -105,8 +126,10 @@ export async function destroy(id: string) {
   return true;
 }
 
-// A named context holds cookies between requests, but only one request page should live in it.
-const requestPages = new WeakMap<BrowserContext, Promise<Page>>();
+/** The one page each context may have: the session's persistent tab or a one-off request's tab. */
+const owners = new WeakMap<BrowserContext, Promise<Page>>();
+/** Persistent tabs of named sessions, so sessionStorage and history survive between requests. */
+const tabs = new WeakMap<BrowserContext, Page>();
 
 /** Loopback goes direct, as with Chrome's own --proxy-server (Playwright would otherwise proxy it). */
 const loopbackBypass = "localhost,127.0.0.1,[::1]";
@@ -116,14 +139,16 @@ async function newContext(signal: AbortSignal, proxy?: ProxySettings) {
   signal.throwIfAborted();
   const context = await b.newContext({
     acceptDownloads: false,
+    ...contextEmulation(),
     ...(proxy && { proxy: { ...proxy, bypass: loopbackBypass } }),
   });
   if (signal.aborted) {
     await context.close().catch(() => {});
     signal.throwIfAborted();
   }
+  // Popups and window.open targets are closed at once; only the owner page may live.
   context.on("page", async page => {
-    const owner = await requestPages.get(context)?.catch(() => undefined);
+    const owner = await owners.get(context)?.catch(() => undefined);
     if (owner !== page) await page.close().catch(() => {});
   });
   return { b, context };
@@ -160,8 +185,14 @@ export async function createSession(id: string, signal: AbortSignal, proxy?: Pro
   }
 }
 
-/** Call under inSession so only one request at a time uses or replaces this cookie jar. */
-export async function sessionContext(id: string, ttlMinutes: number, signal: AbortSignal, proxy?: ProxySettings) {
+/**
+ * Call under inSession so only one request at a time uses or replaces this cookie jar.
+ * `proxy` applies when the session is created here. A TTL replacement keeps the session's own proxy,
+ * unless `rotationProxy` is given (strict mode passes "direct", as upstream recreates without a proxy).
+ */
+export async function sessionContext(
+  id: string, ttlMinutes: number, signal: AbortSignal, proxy?: ProxySettings, rotationProxy?: "direct",
+) {
   signal.throwIfAborted();
   const entry = sessions.get(id);
   if (!entry) {
@@ -173,7 +204,7 @@ export async function sessionContext(id: string, ttlMinutes: number, signal: Abo
   if (!ttlMinutes || Date.now() - entry.created < ttlMinutes * 60000) return entry.context;
   log.debug(`Session ${JSON.stringify(id)} is older than its TTL; recreating it.`);
   // The old entry keeps its slot, cookies and proxy until replacement succeeds.
-  const replacement = await installSession(id, signal, entry.proxy);
+  const replacement = await installSession(id, signal, rotationProxy === "direct" ? undefined : entry.proxy);
   await entry.context.close().catch(() => {});
   return replacement;
 }
@@ -183,41 +214,51 @@ export async function temporaryContext(signal: AbortSignal, proxy?: ProxySetting
   return (await newContext(signal, proxy)).context;
 }
 
+async function openTab(context: BrowserContext, signal: AbortSignal) {
+  const opening = context.newPage();
+  owners.set(context, opening);
+  // If the request ends first, the tab is still closed once Chrome creates it.
+  opening.then(p => { if (signal.aborted && tabs.get(context) !== p) void p.close().catch(() => {}); }, () => {});
+  const page = await abortable(signal, opening);
+  page.setDefaultTimeout(0); // The caller's deadline covers the entire request.
+  page.setDefaultNavigationTimeout(0);
+  return page;
+}
+
+async function sessionTab(context: BrowserContext, signal: AbortSignal) {
+  const existing = tabs.get(context);
+  if (existing && !existing.isClosed()) return existing;
+  const page = await openTab(context, signal);
+  tabs.set(context, page);
+  page.once("crash", () => dropTab(context, page));
+  return page;
+}
+
+function dropTab(context: BrowserContext, page: Page) {
+  if (tabs.get(context) === page) tabs.delete(context);
+  return page.close().catch(() => {});
+}
+
 /* ---------- navigation ---------- */
 
 export type Cookies = Parameters<BrowserContext["addCookies"]>[0];
 export interface Navigation {
   url: string;
   postData?: string;
+  /** Default mode: added to the context before the first navigation, for the request URL. */
   cookies: Cookies;
+  /** Strict mode: Selenium add_cookie inputs, applied after the first navigation, then the page reloads. */
+  seleniumCookies?: SeleniumCookieInput[];
   returnOnlyCookies: boolean;
   returnScreenshot: boolean;
   disableMedia: boolean;
   waitInSeconds: number;
+  /** Mirror FlareSolverr v3.5.2's response and request semantics. */
+  strict?: boolean;
 }
 
-async function submit(page: Page, url: string, postData: string) {
-  const [response] = await Promise.all([
-    page.waitForNavigation({ waitUntil: "load" }),
-    page.evaluate(({ url, postData }) => {
-      const form = document.createElement("form");
-      form.method = "POST";
-      form.action = url;
-      const fields = document.createDocumentFragment();
-      for (const [name, value] of new URLSearchParams(postData)) {
-        const field = document.createElement("input");
-        field.type = "hidden";
-        field.name = name;
-        field.value = value;
-        fields.append(field);
-      }
-      form.append(fields);
-      document.body.append(form);
-      HTMLFormElement.prototype.submit.call(form);
-    }, { url, postData }),
-  ]);
-  return response;
-}
+/** An opaque-origin, UTF-8 page from which a POST form is submitted (no Origin, no Referer). */
+const blankDocument = "data:text/html;charset=utf-8,<!DOCTYPE html><html><body></body></html>";
 
 const blockedTypes = new Set(["image", "media", "font", "stylesheet"]);
 const redirects = new Set([301, 302, 303, 307, 308]);
@@ -226,86 +267,220 @@ const withoutHash = (url: string) => url.split("#")[0];
 /** Responses that never become the page's document: redirect hops and 204/205 (Chrome keeps the old page). */
 const isDocumentCandidate = (status: number) => !redirects.has(status) && status !== 204 && status !== 205;
 
-/** Raised when the committed document is a Cloudflare challenge; nothing is attempted to pass it. */
-export class VerificationRequired extends Error {
-  constructor() {
-    super("Site requires verification (Cloudflare challenge, cf-mitigated: challenge); this service does not solve challenges.");
+type Step = <T>(work: Promise<T>) => Promise<T>;
+
+/** Match the final main-frame loader to the HTTP response that supplied its document.
+ * A history or fragment update keeps the loader. A networkless document gets a different one. */
+async function trackDocuments(page: Page, cdp: CDPSession, step: Step) {
+  const { frameTree } = await step(cdp.send("Page.getFrameTree"));
+  // These event streams can arrive in either order. Preserve response order for repeated
+  // visits to the same URL, so an uncommitted request cannot overwrite the active response.
+  const documents = new Map<string, { loaders: string[]; responses: Response[] }>();
+  const entry = (url: string) => {
+    const key = withoutHash(url);
+    let item = documents.get(key);
+    if (!item) {
+      item = { loaders: [], responses: [] };
+      documents.set(key, item);
+    }
+    return item;
+  };
+  const onResponse = (response: Response) => {
+    const request = response.request();
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame() && isDocumentCandidate(response.status())) {
+      entry(response.url()).responses.push(response);
+    }
+  };
+  cdp.on("Network.responseReceived", event => {
+    if (event.type === "Document" && event.frameId === frameTree.frame.id
+        && /^https?:/.test(event.response.url) && isDocumentCandidate(event.response.status)) {
+      entry(event.response.url).loaders.push(event.loaderId);
+    }
+  });
+  await step(cdp.send("Network.enable"));
+  page.on("response", onResponse);
+  return {
+    async current() {
+      const { frameTree: current } = await step(cdp.send("Page.getFrameTree"));
+      for (const { loaders, responses } of documents.values()) {
+        const index = loaders.indexOf(current.frame.loaderId);
+        if (index !== -1) return responses[index];
+      }
+    },
+    stop() { page.off("response", onResponse); },
+  };
+}
+
+/** A GET that always loads a new document, also when only the fragment differs from the tab's URL. */
+async function load(page: Page, url: string, step: Step) {
+  if (url.includes("#") && withoutHash(page.url()) === withoutHash(url)) await step(page.goto("about:blank"));
+  return step(page.goto(url, { waitUntil: "load" }));
+}
+
+async function submit(page: Page, url: string, postData: string, strict: boolean, step: Step) {
+  await step(page.goto(strict ? upstreamFormPage(postData) : blankDocument, { waitUntil: "load" }));
+  const [response] = await step(Promise.all([
+    page.waitForNavigation({ waitUntil: "load" }),
+    strict
+      ? page.evaluate(url => {
+        const form = document.getElementById("hackForm") as HTMLFormElement;
+        Element.prototype.setAttribute.call(form, "action", url);
+        HTMLFormElement.prototype.submit.call(form);
+      }, url)
+      : page.evaluate(({ url, postData }) => {
+        const form = document.createElement("form");
+        form.method = "POST";
+        form.action = url;
+        const fields = document.createDocumentFragment();
+        for (const [name, value] of new URLSearchParams(postData)) {
+          const field = document.createElement("input");
+          field.type = "hidden";
+          field.name = name;
+          field.value = value;
+          fields.append(field);
+        }
+        form.append(fields);
+        document.body.append(form);
+        HTMLFormElement.prototype.submit.call(form);
+      }, { url, postData }),
+  ]));
+  return response;
+}
+
+/** Selenium's delete_cookie(name) then add_cookie(cookie), against the page's current URL. */
+async function addSeleniumCookies(cdp: CDPSession, url: string, cookies: SeleniumCookieInput[], step: Step) {
+  const host = new URL(url).hostname;
+  for (const c of cookies) {
+    // ChromeDriver refuses a domain the current document does not belong to (CDP alone would accept it).
+    const domain = c.domain?.replace(/^\./, "").toLowerCase();
+    if (domain && host !== domain && !host.endsWith(`.${domain}`)) throw new Error(`invalid cookie domain '${c.domain}'`);
+    const visible = (await step(cdp.send("Network.getCookies", { urls: [url] }))).cookies;
+    for (const old of visible.filter(v => v.name === c.name)) {
+      await step(cdp.send("Network.deleteCookies", { name: c.name, url, domain: old.domain, path: old.path }));
+    }
+    const result = await step(cdp.send("Network.setCookie", {
+      name: c.name, value: c.value, url, path: c.path ?? "/",
+      ...(c.domain && { domain: c.domain }),
+      secure: c.secure ?? false, httpOnly: c.httpOnly ?? false,
+      ...(c.sameSite && { sameSite: c.sameSite }),
+      ...(c.expiry !== undefined && { expires: c.expiry }),
+    }).catch(() => ({ success: false })));
+    if (result.success === false) throw new Error(`unable to set cookie '${c.name}'`);
   }
 }
 
-/** `cf-mitigated: challenge` per Cloudflare's docs; repeated headers arrive joined by ", " or newlines. */
-export const isCloudflareChallenge = (value: string | null) =>
-  !!value && value.split(/[,\n]/).some(v => v.trim().toLowerCase() === "challenge");
+/** Identify a committed verification or denial page from headers and the main document; never interact. */
+async function inspect(page: Page, response: Response, headers: Record<string, string>, step: Step) {
+  if (isCloudflareChallenge(headers["cf-mitigated"])) throw new VerificationRequired();
+  if (!("cf-ray" in headers) && !/cloudflare|ddos-guard/i.test(headers.server ?? "")) return;
+  const signals = await step(page.mainFrame().evaluate(collectSignals));
+  const block = classifyBlock(response.status(), headers, signals);
+  if (!block) return;
+  log.info(`Detected ${block.evidence} on ${new URL(response.url()).host}.`);
+  if (block.kind === "denial") throw new AccessDenied(block);
+  throw new VerificationRequired(block.evidence);
+}
 
-export async function navigate(context: BrowserContext, req: Navigation, signal: AbortSignal) {
+/**
+ * Render one request. `persistent` reuses the context's session tab and leaves it on the final page;
+ * otherwise the tab is the caller's to discard with its context.
+ */
+export async function navigate(context: BrowserContext, req: Navigation, signal: AbortSignal, persistent = false) {
   signal.throwIfAborted();
-  const opening = context.newPage();
-  requestPages.set(context, opening);
-  const page = await opening;
-  const cancel = () => { void page.close().catch(() => {}); };
-  signal.addEventListener("abort", cancel, { once: true });
+  const strict = req.strict === true;
+  const step: Step = work => abortable(signal, work);
+  const page = persistent ? await sessionTab(context, signal) : await openTab(context, signal);
+  let documents: Awaited<ReturnType<typeof trackDocuments>> | undefined;
+  const attaching = context.newCDPSession(page);
+  let succeeded = false;
   try {
     signal.throwIfAborted();
-    page.setDefaultTimeout(0); // The caller's deadline covers the entire request.
-    page.setDefaultNavigationTimeout(0);
-    if (req.cookies.length) await context.addCookies(req.cookies);
-    if (req.disableMedia) {
+    const cdp = await step(attaching);
+    documents = await trackDocuments(page, cdp, step);
+    if (req.disableMedia && strict) {
+      // Upstream's extension list through Network.setBlockedURLs; cleared when this CDP session detaches.
+      await step(cdp.send("Network.setBlockedURLs", { urls: upstreamBlockedUrls }));
+    } else if (req.disableMedia) {
       // The page can close under a pending route (deadline, client gone, shutdown); ignore that.
-      await page.route("**/*", route =>
-        (blockedTypes.has(route.request().resourceType()) ? route.abort() : route.continue()).catch(() => {}));
+      await step(page.route("**/*", route =>
+        (blockedTypes.has(route.request().resourceType()) ? route.abort() : route.continue()).catch(() => {})));
     }
-    // Track the main frame's document responses so the reported status/headers match the committed page.
-    let pending: Response | undefined;
-    let committed: Response | undefined;
-    page.on("response", response => {
-      const request = response.request();
-      if (request.isNavigationRequest() && request.frame() === page.mainFrame() && isDocumentCandidate(response.status())) {
-        pending = response;
+    const open = () => (req.postData === undefined
+      ? load(page, req.url, step)
+      : submit(page, req.url, req.postData, strict, step));
+    if (strict) {
+      // Upstream navigates, sets cookies for the page it landed on (after redirects), then loads again.
+      await open();
+      if (req.seleniumCookies?.length) {
+        await addSeleniumCookies(cdp, page.url(), req.seleniumCookies, step);
+        await open();
       }
-    });
-    page.on("requestfailed", request => {
-      if (pending?.request() === request) pending = undefined;
-    });
-    page.on("framenavigated", frame => {
-      if (frame === page.mainFrame() && pending && withoutHash(pending.url()) === withoutHash(frame.url())) {
-        committed = pending;
-        pending = undefined; // History API updates keep the current document's response.
-      }
-    });
-    const initial = req.postData === undefined
-      ? await page.goto(req.url, { waitUntil: "load" })
-      : await submit(page, req.url, req.postData);
-    if (!req.returnOnlyCookies && req.waitInSeconds) await page.waitForTimeout(Math.min(req.waitInSeconds * 1000, MAX_DEADLINE_MS));
+    } else {
+      if (req.cookies.length) await step(context.addCookies(req.cookies));
+      await open();
+    }
+    if (!req.returnOnlyCookies && req.waitInSeconds) {
+      await step(page.waitForTimeout(Math.min(req.waitInSeconds * 1000, MAX_DEADLINE_MS)));
+    }
     // Settle any navigation the page itself started (e.g. meta refresh) without solving anything.
-    await page.waitForLoadState("load");
+    await step(page.waitForLoadState("load"));
     const url = page.url();
-    const response = committed ?? initial;
+    const response = await documents.current();
     if (!response) throw new Error("Chrome returned no document response.");
-    // Cloudflare's documented signal for a challenge page. Report it as an error; never interact with it.
-    if (isCloudflareChallenge(await response.headerValue("cf-mitigated"))) throw new VerificationRequired();
-    const cookies = (await context.cookies(url)).map(cookie => ({
-      ...cookie,
-      // Selenium's field, as upstream FlareSolverr returns it: whole seconds, persistent cookies only.
-      ...(cookie.expires > 0 && { expiry: Math.floor(cookie.expires) }),
-      session: cookie.expires === -1,
-      size: Buffer.byteLength(cookie.name + cookie.value),
-    }));
-    const html = req.returnOnlyCookies ? undefined : await page.content();
+    const headers = await step(response.allHeaders());
+    await inspect(page, response, headers, step);
+
+    const cookies = strict
+      ? (await step(cdp.send("Network.getCookies", { urls: [url] }))).cookies
+        .map(c => seleniumCookie(c as CdpCookie))
+      : (await step(context.cookies(url))).map(cookie => ({
+        ...cookie,
+        // Selenium's field, as upstream FlareSolverr returns it: whole seconds, persistent cookies only.
+        ...(cookie.expires > 0 && { expiry: Math.floor(cookie.expires) }),
+        session: cookie.expires === -1,
+        size: Buffer.byteLength(cookie.name + cookie.value),
+      }));
+    const html = req.returnOnlyCookies
+      ? undefined
+      : await step(strict ? page.evaluate(chromedriverPageSource) : page.content());
     if (html !== undefined && config.logHtml) log.debug(`Response HTML:\n${html}`);
+    const userAgent = await step(page.evaluate(() => navigator.userAgent));
+    const screenshot = req.returnScreenshot
+      ? (await step(page.screenshot({ fullPage: false }))).toString("base64")
+      : undefined;
+    succeeded = true;
     return {
       url,
-      status: response.status(),
+      // Upstream (Selenium) cannot see the response: it always reports 200 and empty headers.
+      status: strict ? 200 : response.status(),
+      ...(html !== undefined && { headers: strict ? {} : headers, response: html }),
       cookies,
-      userAgent: await page.evaluate(() => navigator.userAgent),
-      ...(html !== undefined && { headers: await response.allHeaders(), response: html }),
-      ...(req.returnScreenshot && { screenshot: (await page.screenshot({ fullPage: false })).toString("base64") }),
+      userAgent,
+      ...(screenshot !== undefined && { screenshot }),
       turnstile_token: null, // Upstream field; never set because this service does not solve Turnstile.
     };
   } finally {
-    requestPages.delete(context);
-    signal.removeEventListener("abort", cancel);
+    documents?.stop();
     await page.unrouteAll({ behavior: "ignoreErrors" }).catch(() => {});
-    await page.close().catch(() => {});
+    const detach = attaching.then(session => session.detach()).catch(() => {});
+    if (!signal.aborted) await detach;
+    if (!persistent) await page.close().catch(() => {});
+    else if (!succeeded) await quiesce(context, page, signal.aborted);
+  }
+}
+
+/**
+ * After a failed, blocked or abandoned session request, stop whatever the tab was doing (a pending
+ * navigation, challenge scripts) before the next request. sessionStorage survives about:blank; a tab
+ * that cannot be reset, or whose request was abandoned mid-flight, is closed and reopened next time.
+ */
+async function quiesce(context: BrowserContext, page: Page, aborted: boolean) {
+  if (page.isClosed()) return void dropTab(context, page);
+  if (aborted) return void (await dropTab(context, page));
+  try {
+    await page.goto("about:blank", { timeout: 3000 });
+  } catch {
+    await dropTab(context, page);
   }
 }
 
