@@ -433,15 +433,23 @@ async function clickVerify(
   }
 
   if (!(await active())) return;
-  try {
-    const button = page.locator(verifyButtonSelector).first();
-    if (await step(button.isVisible())) {
-      await step(button.click({ position: { x: 5, y: 7 }, timeout: 1000 }));
-      log.debug("The Cloudflare 'Verify you are human' button found and clicked.");
+  const handle = await page.locator(verifyButtonSelector).first().elementHandle({ timeout: 1000 }).catch(() => null);
+  if (handle) {
+    try {
+      // Bind the click to the element from the checked document: a navigation detaches it and
+      // the evaluation throws instead of clicking a control on the destination page.
+      if (await handle.isVisible() && await active()) {
+        await step(handle.evaluate(element => (element as HTMLElement).click()));
+        log.debug("The Cloudflare 'Verify you are human' button found and clicked.");
+      }
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error instanceof AccessDenied) throw error;
+      log.debug("The Cloudflare 'Verify you are human' button not found on the page.");
+    } finally {
+      await handle.dispose().catch(() => {});
     }
-  } catch (error) {
-    signal.throwIfAborted();
-    if (error instanceof AccessDenied) throw error;
+  } else {
     log.debug("The Cloudflare 'Verify you are human' button not found on the page.");
   }
   await step(page.waitForTimeout(2000));
@@ -522,13 +530,24 @@ async function inspect(
   throw new VerificationRequired(block.evidence);
 }
 
+/** Playwright's actionability/timeout error, as opposed to a navigation race. */
+const isPlaywrightTimeout = (error: unknown) => error instanceof Error && error.name === "TimeoutError";
+
 /** A challenge page's document can briefly vanish while it reloads itself; read across that gap. */
 async function readBlock(page: Page, documents: Awaited<ReturnType<typeof trackDocuments>>, step: Step) {
-  // Give a missing response one second. A non-HTTP document must fail, not consume the deadline.
+  // Give a missing or stalled response one second. A non-HTTP document must fail, not consume the deadline.
   const deadline = Date.now() + 1000;
   for (;;) {
-    // A reloading challenge commits its response before its markers are parsed; wait for the DOM.
-    await step(page.waitForLoadState("domcontentloaded"));
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return undefined;
+    try {
+      // A reloading challenge commits its response before its markers are parsed; wait for the DOM.
+      // Bound the wait too: a stalled blob:/data: document never reaches DOMContentLoaded.
+      await step(page.waitForLoadState("domcontentloaded", { timeout: remaining }));
+    } catch (error) {
+      if (isPlaywrightTimeout(error)) return undefined;
+      if (!isNavigationRace(error)) throw error;
+    }
     const response = await documents.current();
     if (response) {
       const headers = await step(response.allHeaders());
@@ -672,6 +691,9 @@ export async function navigate(context: BrowserContext, req: Navigation, signal:
       await step(page.waitForTimeout(Math.min(req.waitInSeconds * 1000, MAX_DEADLINE_MS)));
     }
     // The challenge or the wait may have let the page navigate; report the document it settled on.
+    // Check for an HTTP document first: a stalled blob:/data: page would otherwise hold this wait.
+    const pending = await readBlock(page, documents, step);
+    if (!pending) throw new Error("Chrome returned no document response.");
     await step(page.waitForLoadState("load"));
     const url = page.url();
     const response = await documents.current();
