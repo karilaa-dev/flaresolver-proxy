@@ -511,6 +511,8 @@ async function inspect(
 /** A challenge page's document can briefly vanish while it reloads itself; read across that gap. */
 async function readBlock(page: Page, documents: Awaited<ReturnType<typeof trackDocuments>>, step: Step) {
   for (;;) {
+    // A reloading challenge commits its response before its markers are parsed; wait for the DOM.
+    await step(page.waitForLoadState("domcontentloaded"));
     const response = await documents.current();
     if (response) {
       const headers = await step(response.allHeaders());
@@ -603,10 +605,6 @@ export async function navigate(context: BrowserContext, req: Navigation, signal:
     }
     // Settle any navigation the page itself started (e.g. meta refresh) without solving anything.
     await step(page.waitForLoadState("load"));
-    let url = page.url();
-    let response = await documents.current();
-    if (!response) throw new Error("Chrome returned no document response.");
-    let headers = await step(response.allHeaders());
     // Upstream waits for a detected challenge to clear before waiting or capturing anything.
     let challengeSolved = false;
     let challengedResponse: Response | undefined;
@@ -618,14 +616,12 @@ export async function navigate(context: BrowserContext, req: Navigation, signal:
     if (!req.returnOnlyCookies && req.waitInSeconds) {
       await step(page.waitForTimeout(Math.min(req.waitInSeconds * 1000, MAX_DEADLINE_MS)));
     }
-    if (solveCaptcha || req.waitInSeconds) {
-      // The challenge or the wait may have let the page navigate; report the document it settled on.
-      await step(page.waitForLoadState("load"));
-      url = page.url();
-      response = await documents.current();
-      if (!response) throw new Error("Chrome returned no document response.");
-      headers = await step(response.allHeaders());
-    }
+    // The challenge or the wait may have let the page navigate; report the document it settled on.
+    await step(page.waitForLoadState("load"));
+    const url = page.url();
+    const response = await documents.current();
+    if (!response) throw new Error("Chrome returned no document response.");
+    const headers = await step(response.allHeaders());
     // A cf-mitigated header on the response whose own markers we watched clear is solved.
     await inspect(page, response, headers, step, !(challengeSolved && challengedResponse === response));
 
