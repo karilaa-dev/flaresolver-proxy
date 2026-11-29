@@ -86,7 +86,8 @@ describe("other upstream settings", () => {
   });
 
   test("settings that cannot apply here are noted, not fatal", () => {
-    expect(loadConfig({ BROWSER_WAIT_TIMEOUT: "5" }).warnings).toEqual([expect.stringContaining("BROWSER_WAIT_TIMEOUT has no effect")]);
+    expect(loadConfig({ BROWSER_WAIT_TIMEOUT: "5" }).warnings).toEqual([]);
+    expect(loadConfig({ BROWSER_WAIT_TIMEOUT: "5" }).browserWaitTimeoutMs).toBe(5000);
     expect(loadConfig({ HEADLESS: "false" }).warnings).toEqual([expect.stringContaining("HEADLESS has no effect")]);
     expect(loadConfig({ HEADLESS: "true" }).warnings).toEqual([]);
   });

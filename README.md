@@ -2,9 +2,10 @@
 
 A Bun service that exposes the five FlareSolverr v3.5.2 `/v1` commands using an
 existing Chrome DevTools endpoint, such as the one provided by Karakeep. Applications
-can fetch rendered pages, submit forms, take screenshots, and keep a tab open across
-requests in a named session. The adapter reports verification and access-denial pages
-as errors. It performs ordinary browser navigation.
+can fetch rendered pages, submit forms, take screenshots, solve an embedded Cloudflare
+Turnstile CAPTCHA when a request sets `tabs_till_verify`, and keep a tab open across
+requests in a named session. The adapter reports other verification and access-denial
+pages as errors. It performs ordinary browser navigation.
 
 The default response includes the site's HTTP status and headers. For clients that
 depend on Selenium's exact response fields and request behavior, set
@@ -53,15 +54,16 @@ bun run start            # listens on 127.0.0.1:8191
 | `PROMETHEUS_ENABLED` | `false`                     | Upstream setting. Start the [Prometheus exporter](#prometheus-exporter). |
 | `PROMETHEUS_PORT`    | `8192`                      | Upstream setting. Exporter port. |
 | `PROMETHEUS_HOST`    | `HOST`                      | Not upstream (which binds `0.0.0.0`). Exporter bind address. |
-| `CAPTCHA_SOLVER`     | none                        | Upstream setting. Any value other than `none` makes the service **refuse to start**. |
+| `CAPTCHA_SOLVER`     | none                        | Accepted for compatibility. FlareSolverr v3.5.2 ships no working external solver adapters, so this is a no-op; Turnstile is solved only when a request sets `tabs_till_verify`. |
+| `BROWSER_WAIT_TIMEOUT` | `1`                       | Upstream setting. Seconds to wait for a detected challenge to clear during a `tabs_till_verify` request, before pressing the verification key again. |
 
 Use a stable HTTP endpoint you control for `TEST_URL`. A navigation or connection
 failure stops startup before the API begins listening. With `TEST_URL` unset, the
 API can start while Chrome is offline. Use `/ready` to check the connection.
 
 Karakeep controls Chrome's launch mode. Configure `HEADLESS` on the Chrome container.
-Upstream uses `BROWSER_WAIT_TIMEOUT` for challenge waits. Ordinary adapter requests
-use `maxTimeout` and `waitInSeconds`.
+`BROWSER_WAIT_TIMEOUT` applies to challenge waits during `tabs_till_verify`; ordinary
+adapter requests use `maxTimeout` and `waitInSeconds`.
 
 ### Exposure
 
@@ -207,6 +209,7 @@ content type is treated as an empty command.
 | `returnScreenshot`    | boolean | Add `solution.screenshot` (a base64 PNG of the viewport). |
 | `disableMedia`        | boolean | Block images, media, fonts and stylesheets. Defaults to `DISABLE_MEDIA`. |
 | `waitInSeconds`       | number  | Extra wait after `load` before capturing the page. Skipped for `returnOnlyCookies`. |
+| `tabs_till_verify`    | number  | `request.get` only. Number of Tab presses needed to reach an embedded Turnstile checkbox. The solver presses Tab that many times, presses Space and clicks a visible "Verify you are human" button. The resulting token is returned as `solution.turnstile_token`. Ignored by `request.post`, as upstream. |
 
 Booleans also accept `"true"`/`"false"` and `0`/`1`. Requests on the same session run
 one at a time.
@@ -237,7 +240,8 @@ Success:
   navigates itself, for example with a meta refresh during `waitInSeconds`, they
   describe the page it ends on.
 - `cookies` are the cookies Chrome would send to the final URL.
-- `turnstile_token` is always `null`.
+- `turnstile_token` is the Turnstile token when the request set `tabs_till_verify` and the
+  solver found one, otherwise `null`.
 
 #### Cookies
 
@@ -300,13 +304,13 @@ As upstream, they are accepted, logged as a warning and ignored.
 #### Verification and access-denial pages
 
 When the main-frame document that Chrome commits (after redirects, and after any
-`waitInSeconds` wait) was served with `cf-mitigated: challenge`, `request.get` and
-`request.post` fail, with or without a session and with `returnOnlyCookies`:
+`waitInSeconds` wait) was served with `cf-mitigated: challenge`, a request that does
+not set `tabs_till_verify` fails, with or without a session and with `returnOnlyCookies`:
 
 ```json
 {
   "status": "error",
-  "message": "Error: Site requires verification (Cloudflare challenge, cf-mitigated: challenge); this service does not solve challenges.",
+  "message": "Error: Site requires verification (Cloudflare challenge, cf-mitigated: challenge); this adapter does not solve this challenge automatically.",
   "startTimestamp": 1700000000000, "endTimestamp": 1700000000450, "version": "3.5.2"
 }
 ```
@@ -316,7 +320,20 @@ document for recognizable Cloudflare verification and access-denial pages and
 DDoS-Guard verification pages. Other DDoS-Guard denials can be returned as ordinary
 HTTP responses. A normal page can contain a verification widget, and many sites use `403`
 or `429` for their own errors. Those alone do not trigger a verification error.
-Automatic challenge solving is outside the adapter's feature set.
+
+A `request.get` that sets `tabs_till_verify` opts into FlareSolverr v3.5.2's embedded
+Turnstile flow. When the final document contains `input[name="cf-turnstile-response"]`,
+the adapter presses Tab the requested number of times, presses Space, and clicks a
+visible "Verify you are human" button, retrying until a response input holds a token
+different from the one it held before the click. Every matching input is watched, so a
+page with several widgets (one invisible, one interactive) still yields the token of
+the widget that was solved; upstream reads only the first input. The token is returned
+as `solution.turnstile_token`.
+If a Cloudflare challenge is also detected, the adapter waits for it to clear (up to the
+request deadline) using `BROWSER_WAIT_TIMEOUT` between attempts, and reports
+`"message": "Challenge solved!"` (counted as `solved` by the exporter). This is the only
+CAPTCHA flow the adapter performs. Other automatic challenge solving, and all
+`request.post` CAPTCHA solving, remain outside its feature set, as in upstream v3.5.2.
 
 ### Prometheus exporter
 
@@ -329,7 +346,8 @@ With `PROMETHEUS_ENABLED=true`, metrics are served on `PROMETHEUS_HOST:PROMETHEU
 
 Every `/v1` call is counted, as upstream. `domain` is the final URL's host, else the
 request URL's host, else `unknown`. `result` follows upstream's mapping of the message:
-errors are `error`. An ordinary render counts as `unknown` in default mode.
+errors are `error`, and a request that cleared a challenge reports `Challenge solved!`
+and counts as `solved`. An ordinary render counts as `unknown` in default mode.
 Strict mode reports `Challenge not detected!` when no known marker was found, which
 counts as `not_detected`.
 Standard `process_*` metrics report CPU time, resident memory and start time for
@@ -355,8 +373,10 @@ on FlareSolverr v3.5.2's Selenium behavior. The choice applies to all callers.
 Both modes restrict navigation targets to HTTP(S), apply the configured session
 and concurrency limits, and include queueing in the request deadline. Chrome's
 launch flags, TLS settings and user agent belong to Karakeep. Verification errors
-take precedence over successful-response formatting. `turnstile_token` stays
-`null` and requests for `tabs_till_verify` return an error.
+take precedence over successful-response formatting. `turnstile_token` is `null`
+unless the request sets `tabs_till_verify` and the solver obtains one. For Turnstile,
+the only deliberate difference from upstream is that every `cf-turnstile-response`
+input is watched, not just the first.
 
 ## How it treats Karakeep's Chrome
 
@@ -394,8 +414,8 @@ stubs (one requiring Basic credentials) that answer for a fake host themselves, 
 loaded page proves Chrome went through the proxy. It exercises redirects, 204s after
 load, cookies (paths, expiry), form POST, a 403 "challenge-looking" page and a 429
 returned as received, `cf-mitigated: challenge` errors (GET, POST, redirect, session,
-cookies only), meta-refresh
-with `waitInSeconds`, screenshots, `disableMedia` with deadlines, a deadline longer
+cookies only), Turnstile `tabs_till_verify` solving (keyboard and verify-button paths),
+meta-refresh with `waitInSeconds`, screenshots, `disableMedia` with deadlines, a deadline longer
 than the HTTP server's idle timeout, sessions and TTL, per-request/session/`PROXY_URL`
 proxy precedence, CDP reconnects, and the check that Chrome's page targets are
 unchanged afterwards.

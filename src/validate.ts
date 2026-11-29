@@ -162,6 +162,17 @@ function timeout(body: Body) {
   return Math.min(ms, config.maxTimeoutMs);
 }
 
+/**
+ * Upstream's tabs_till_verify: the number of Tab presses needed to reach the Turnstile checkbox.
+ * Only request.get uses it; request.post ignores it, as FlareSolverr v3.5.2 does.
+ */
+function tabsTillVerify(body: Body) {
+  const value = number(body.tabs_till_verify, "'tabs_till_verify'");
+  if (value === undefined) return undefined;
+  if (!Number.isInteger(value) || value < 0) throw new BadRequest("'tabs_till_verify' must be a non-negative integer.");
+  return value;
+}
+
 /** Fields that upstream FlareSolverr accepts but ignores (removed in v2). */
 const legacy = ["headers", "userAgent", "returnRawHtml", "download"] as const;
 
@@ -171,9 +182,6 @@ export function parseCommand(input: unknown): Command {
   const cmd = body.cmd;
   if (!present(cmd)) throw new BadRequest("Request parameter 'cmd' is mandatory.");
   if (typeof cmd !== "string") throw new BadRequest(`Request parameter 'cmd' = '${JSON.stringify(cmd)}' is invalid.`);
-  if (present(body.tabs_till_verify)) {
-    throw new BadRequest("'tabs_till_verify' asks for Turnstile CAPTCHA solving, which this service does not do.");
-  }
   const warnings = legacy.filter(key => present(body[key]))
     .map(key => `Request parameter '${key}' was removed in FlareSolverr v2 and is ignored.`);
 
@@ -201,6 +209,8 @@ export function parseCommand(input: unknown): Command {
   } else if (present(body.postData)) {
     throw new BadRequest("Cannot use 'postBody' when sending a GET request.");
   }
+  // Upstream supports the Turnstile tab count only for GET; POST silently ignores it.
+  const tabs = cmd === "request.get" ? tabsTillVerify(body) : undefined;
   const waitInSeconds = number(body.waitInSeconds, "'waitInSeconds'") ?? 0;
   const ttlMinutes = number(body.session_ttl_minutes, "'session_ttl_minutes'") ?? 0;
   const strict = strictCompat();
@@ -216,6 +226,7 @@ export function parseCommand(input: unknown): Command {
       postData,
       cookies: strict ? [] : cookies(body.cookies, url),
       ...(strict && { seleniumCookies: seleniumCookies(body.cookies), strict }),
+      ...(tabs !== undefined && { tabsTillVerify: tabs }),
       returnOnlyCookies: bool(body, "returnOnlyCookies"),
       returnScreenshot: bool(body, "returnScreenshot"),
       disableMedia: bool(body, "disableMedia", config.disableMedia),

@@ -53,10 +53,10 @@ describe("/v1 errors", () => {
     expect((await v1({ cmd: "sessions.destroy" })).body.message).toBe("Error: The session doesn't exist.");
   });
 
-  test("Turnstile solving is refused explicitly", async () => {
-    const { http, body } = await v1({ cmd: "request.get", url: "https://x", tabs_till_verify: 2 });
+  test("invalid tabs_till_verify is a validation error, not a challenge error", async () => {
+    const { http, body } = await v1({ cmd: "request.get", url: "https://x", tabs_till_verify: 1.5 });
     expect(http).toBe(500);
-    expect(body.message).toContain("does not do");
+    expect(body.message).toContain("'tabs_till_verify' must be a non-negative integer");
     expect(body.solution).toBeUndefined();
   });
 
@@ -91,7 +91,7 @@ describe("metrics", () => {
     config.prometheusEnabled = true;
     try {
       record("example.com", "Error: boom", 12.5);
-      await v1({ cmd: "request.get", url: "https://metrics.test/", tabs_till_verify: 1 });
+      await v1({ cmd: "request.get", url: "https://metrics.test/", tabs_till_verify: 1.5 });
       const text = render();
       expect(text).toContain("# TYPE flaresolverr_request_total counter");
       expect(text).toContain('flaresolverr_request_total{domain="example.com",result="error"} 1.0');
@@ -146,7 +146,7 @@ describe("passive identification", () => {
   });
 
   test("errors name the vendor and distinguish denial from verification", () => {
-    expect(new VerificationRequired().message).toBe("Site requires verification (Cloudflare challenge, cf-mitigated: challenge); this service does not solve challenges.");
+    expect(new VerificationRequired().message).toBe("Site requires verification (Cloudflare challenge, cf-mitigated: challenge); this adapter does not solve this challenge automatically.");
     const denial = new AccessDenied({ kind: "denial", vendor: "Cloudflare", evidence: "Cloudflare block page, HTTP 403" });
     expect(denial.message).toBe("Access denied by Cloudflare (Cloudflare block page, HTTP 403); this is a block, not a verification challenge.");
   });

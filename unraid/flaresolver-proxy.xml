@@ -9,7 +9,7 @@
   <Privileged>false</Privileged>
   <Support>https://github.com/karilaa-dev/flaresolver-proxy/issues</Support>
   <Project>https://github.com/karilaa-dev/flaresolver-proxy</Project>
-  <Overview>FlareSolverr-compatible /v1 API that renders pages with an existing Chrome (for example Karakeep's) over the Chrome DevTools Protocol. It does not bundle Chrome and does not solve challenges or CAPTCHAs. The API has no authentication: expose it only on a trusted network. The default tag follows published releases. Use :v0.9 to pin that release.</Overview>
+  <Overview>FlareSolverr-compatible /v1 API that renders pages with an existing Chrome (for example Karakeep's) over the Chrome DevTools Protocol. It does not bundle Chrome. It solves embedded Cloudflare Turnstile CAPTCHAs when a request sets tabs_till_verify; other challenges and CAPTCHAs are reported as errors. The API has no authentication: expose it only on a trusted network. The default tag follows published releases. Use :v0.9 to pin that release.</Overview>
   <Category>Tools: Network:Proxy</Category>
   <WebUI/>
   <TemplateURL>https://raw.githubusercontent.com/karilaa-dev/flaresolver-proxy/main/unraid/flaresolver-proxy.xml</TemplateURL>

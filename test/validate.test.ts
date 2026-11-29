@@ -51,10 +51,17 @@ describe("parseCommand", () => {
     bad({ cmd: "sessions.create", session: 123 }, /session/);
   });
 
-  test("challenge solving requests are refused explicitly", () => {
-    bad({ cmd: "request.get", url: "https://x", tabs_till_verify: 3 }, /Turnstile CAPTCHA solving.*does not do/);
-    bad({ cmd: "request.post", url: "https://x", postData: "a=1", tabs_till_verify: 0 }, /tabs_till_verify/);
-    expect(nav({ tabs_till_verify: null }).cmd).toBe("request.get");
+  test("tabs_till_verify is parsed for GET and ignored for POST", () => {
+    expect(nav({ tabs_till_verify: 3 }).nav.tabsTillVerify).toBe(3);
+    expect(nav({ tabs_till_verify: "2" }).nav.tabsTillVerify).toBe(2);
+    expect(nav({ tabs_till_verify: 0 }).nav.tabsTillVerify).toBe(0);
+    expect(nav({ tabs_till_verify: null }).nav.tabsTillVerify).toBeUndefined();
+    bad({ cmd: "request.get", url: "https://x", tabs_till_verify: 1.5 }, /non-negative integer/);
+    bad({ cmd: "request.get", url: "https://x", tabs_till_verify: -1 }, /non-negative integer/);
+    bad({ cmd: "request.get", url: "https://x", tabs_till_verify: "soon" }, /tabs_till_verify/);
+    const posted = parseCommand({ cmd: "request.post", url: "https://x", postData: "a=1", tabs_till_verify: 2 });
+    expect(posted.cmd === "request.post" && posted.nav.tabsTillVerify).toBeUndefined();
+    expect(posted.warnings).toEqual([]);
   });
 
   test("legacy v1 fields are accepted with a warning", () => {
@@ -155,10 +162,19 @@ describe("config", () => {
     expect(loadConfig({ MAX_TIMEOUT_MS: "900000" }).maxTimeoutMs).toBe(900000);
   });
 
-  test("unsupported challenge settings fail loudly", () => {
-    expect(() => loadConfig({ CAPTCHA_SOLVER: "hcaptcha-solver" })).toThrow(/CAPTCHA_SOLVER is not supported/);
-    expect(loadConfig({ CAPTCHA_SOLVER: "none" }).host).toBe("127.0.0.1");
+  test("CAPTCHA_SOLVER is accepted for compatibility; Turnstile uses tabs_till_verify", () => {
+    expect(loadConfig({ CAPTCHA_SOLVER: "hcaptcha-solver" }).warnings).toEqual([expect.stringContaining("CAPTCHA_SOLVER")]);
+    expect(loadConfig({ CAPTCHA_SOLVER: "none" }).warnings).toEqual([]);
+    expect(loadConfig({ CAPTCHA_SOLVER: " NONE " }).warnings).toEqual([]);
+    expect(loadConfig({}).warnings).toEqual([]);
     expect(() => loadConfig({ PROXY_URL: "nope" })).toThrow(/PROXY_URL/);
+  });
+
+  test("BROWSER_WAIT_TIMEOUT is upstream's per-attempt challenge wait in seconds", () => {
+    expect(loadConfig({}).browserWaitTimeoutMs).toBe(1000);
+    expect(loadConfig({ BROWSER_WAIT_TIMEOUT: "5" }).browserWaitTimeoutMs).toBe(5000);
+    expect(loadConfig({ BROWSER_WAIT_TIMEOUT: "0" }).browserWaitTimeoutMs).toBe(0);
+    expect(() => loadConfig({ BROWSER_WAIT_TIMEOUT: "-1" })).toThrow(/BROWSER_WAIT_TIMEOUT/);
   });
 
   test("proxySettings keeps only scheme and host", () => {
