@@ -1,10 +1,10 @@
 /** Operator settings, LOG_FILE, the TEST_URL self-test and process boot/shutdown. Never contacts external hosts. */
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { loadConfig, normalizeLocale, normalizeTimezone } from "../src/config";
-import { createLogger, formatLine } from "../src/log";
+import { createLogger, formatLine, log } from "../src/log";
 import { probeChrome, redactText, redactUrl, runStartupSelfTest, selfTest } from "../src/startup";
 
 const dir = mkdtempSync(join(tmpdir(), "flaresolverr-settings-"));
@@ -242,6 +242,18 @@ describe("TEST_URL self-test", () => {
   test("without TEST_URL Chrome is only probed, never fatal", async () => {
     expect(await probeChrome(async () => { throw new Error("ECONNREFUSED"); })).toBe(false);
     expect(await probeChrome(async () => ({ userAgent: "UA", product: "Chrome/1.0" }))).toBe(true);
+  });
+
+  test("a headless Chrome user agent is called out at startup", async () => {
+    const warn = spyOn(log, "warn");
+    try {
+      expect(await probeChrome(async () => ({
+        userAgent: "Mozilla/5.0 HeadlessChrome/156.0.0.0", product: "Chrome/1.0",
+      }))).toBe(true);
+      expect(warn.mock.calls.map(args => String(args[0])).join("\n")).toContain("running headless");
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 

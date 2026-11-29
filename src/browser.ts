@@ -405,29 +405,53 @@ async function resetFocus(page: Page, step: Step) {
 }
 
 /** Upstream's click_verify: pause, Tab to the widget, press Space, then click the verify button. */
-async function clickVerify(page: Page, tabs: number, step: Step, signal: AbortSignal) {
+async function clickVerify(
+  page: Page, tabs: number, step: Step, signal: AbortSignal, stillChallenged?: () => Promise<boolean>,
+) {
+  const active = async () => !stillChallenged || await stillChallenged();
+
+  await step(page.waitForTimeout(5000));
+  if (!(await active())) {
+    log.debug("Challenge cleared before verification input; not pressing keys.");
+    return;
+  }
   try {
-    await step(page.waitForTimeout(5000));
     for (let i = 0; i < tabs; i++) {
+      if (!(await active())) return;
       await step(page.keyboard.press("Tab"));
       await step(page.waitForTimeout(100));
     }
     await step(page.waitForTimeout(1000));
+    if (!(await active())) return;
     await step(page.keyboard.press("Space"));
     log.debug(`Cloudflare verify checkbox clicked after ${tabs} tabs.`);
   } catch (error) {
     signal.throwIfAborted();
+    if (error instanceof AccessDenied) throw error;
     log.debug(`Cloudflare verify checkbox not found on the page: ${(error as Error).message.split("\n")[0]}`);
+    return;
   }
 
-  try {
-    const button = page.locator(verifyButtonSelector).first();
-    if (await step(button.isVisible())) {
-      await step(button.click({ position: { x: 5, y: 7 }, timeout: 1000 }));
-      log.debug("The Cloudflare 'Verify you are human' button found and clicked.");
+  if (!(await active())) return;
+  const handle = await step(
+    page.locator(verifyButtonSelector).first().elementHandle({ timeout: 1000 }).catch(() => null),
+  );
+  if (handle) {
+    try {
+      // A trusted Playwright click bound to the checked document: a navigation detaches the
+      // handle and the click throws instead of acting on the destination page.
+      if (await active()) {
+        await step(handle.click({ noWaitAfter: true, position: { x: 5, y: 7 }, timeout: 1000 }));
+        log.debug("The Cloudflare 'Verify you are human' button found and clicked.");
+      }
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error instanceof AccessDenied) throw error;
+      log.debug("The Cloudflare 'Verify you are human' button not found on the page.");
+    } finally {
+      await handle.dispose().catch(() => {});
     }
-  } catch {
-    signal.throwIfAborted();
+  } else {
     log.debug("The Cloudflare 'Verify you are human' button not found on the page.");
   }
   await step(page.waitForTimeout(2000));
@@ -497,7 +521,7 @@ async function detectBlock(
   return classifyBlock(response.status(), headers, signals);
 }
 
-/** Never interact with a page outside the requested Turnstile flow. */
+/** Report a verification or denial page that remains after challenge handling. */
 async function inspect(
   page: Page, response: Response, headers: Record<string, string>, step: Step, mitigatedHeader = true,
 ) {
@@ -510,19 +534,33 @@ async function inspect(
 
 /** A challenge page's document can briefly vanish while it reloads itself; read across that gap. */
 async function readBlock(page: Page, documents: Awaited<ReturnType<typeof trackDocuments>>, step: Step) {
+  // Bound only the missing-response gap. A committed HTTP document may use the request deadline.
+  let missingSince: number | undefined;
   for (;;) {
-    // A reloading challenge commits its response before its markers are parsed; wait for the DOM.
-    await step(page.waitForLoadState("domcontentloaded"));
     const response = await documents.current();
-    if (response) {
-      const headers = await step(response.allHeaders());
-      try {
-        return { response, block: await detectBlock(page, response, headers, step, false) };
-      } catch (error) {
-        if (!isNavigationRace(error)) throw error;
-      }
+    if (!response) {
+      missingSince ??= Date.now();
+      if (Date.now() - missingSince >= 1000) return undefined;
+      await step(page.waitForTimeout(100));
+      continue;
     }
-    await step(page.waitForTimeout(100));
+    missingSince = undefined;
+    const headers = await step(response.allHeaders());
+    if (!("cf-ray" in headers) && !/cloudflare|ddos-guard/i.test(headers.server ?? "")) {
+      return { response, block: undefined };
+    }
+    try {
+      const signals = await step(page.mainFrame().evaluate(collectSignals));
+      if (signals.readyState === "loading") {
+        await step(page.waitForTimeout(100));
+        continue;
+      }
+      const current = await documents.current();
+      if (!current || current !== response) continue;
+      return { response: current, block: classifyBlock(current.status(), headers, signals) };
+    } catch (error) {
+      if (!isNavigationRace(error)) throw error;
+    }
   }
 }
 
@@ -530,16 +568,16 @@ async function readBlock(page: Page, documents: Awaited<ReturnType<typeof trackD
 async function challengeBeforeSolve(
   page: Page, documents: Awaited<ReturnType<typeof trackDocuments>>, step: Step,
 ) {
-  const { response, block } = await readBlock(page, documents, step);
-  if (block?.kind === "denial") throw new AccessDenied(block);
-  return block ? response : undefined;
+  const state = await readBlock(page, documents, step);
+  if (state?.block?.kind === "denial") throw new AccessDenied(state.block);
+  return state?.block ? state.response : undefined;
 }
 
 /**
  * Upstream waits up to BROWSER_WAIT_TIMEOUT for the challenge's titles and selectors to disappear,
- * and clicks verify only when that wait times out. Poll the document the same way. Runs only when
- * the request asked for Turnstile solving; the challenge loop presses Tab once, as upstream does.
- * A challenge seen before the widget interaction is passed in so clearing it in place counts.
+ * and clicks verify only when that wait times out. Poll the document the same way. Runs for every
+ * request; the challenge loop presses Tab once, as upstream does. A challenge seen before the
+ * widget interaction is passed in so clearing it in place counts.
  */
 async function waitForChallenge(
   page: Page, documents: Awaited<ReturnType<typeof trackDocuments>>, step: Step, signal: AbortSignal,
@@ -547,27 +585,68 @@ async function waitForChallenge(
 ) {
   let challengedOn = initialChallenge;
   let announced = initialChallenge !== undefined;
+  const read = () => readBlock(page, documents, step);
+
+  let state = await read();
+  if (!state) return { solved: false, challengedOn: undefined };
   for (;;) {
-    const { response, block } = await readBlock(page, documents, step);
-    if (!block) return { solved: challengedOn !== undefined, challengedOn };
-    if (block.kind === "denial") throw new AccessDenied(block);
+    if (!state.block) return { solved: challengedOn !== undefined, challengedOn };
+    if (state.block.kind === "denial") throw new AccessDenied(state.block);
     if (!announced) {
       announced = true;
-      log.info(`Detected ${block.evidence} on ${new URL(response.url()).host}; waiting for it to clear.`);
+      log.info(`Detected ${state.block.evidence} on ${new URL(state.response.url()).host}; waiting for it to clear.`);
     }
-    challengedOn = response;
+    challengedOn = state.response;
+
+    // Upstream polls until the timeout; only a timeout leads to another click.
     const deadline = Date.now() + config.browserWaitTimeoutMs;
-    for (;;) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) break;
-      await step(page.waitForTimeout(Math.min(500, remaining)));
-      const next = await readBlock(page, documents, step);
-      if (!next.block) return { solved: true, challengedOn };
+    let cleared = false;
+    while (Date.now() < deadline) {
+      await step(page.waitForTimeout(Math.min(500, deadline - Date.now())));
+      const next = await read();
+      if (!next) return { solved: true, challengedOn };
+      if (!next.block) {
+        cleared = true;
+        break;
+      }
       if (next.block.kind === "denial") throw new AccessDenied(next.block);
+      state = next;
       challengedOn = next.response;
     }
-    await clickVerify(page, 1, step, signal);
+    if (cleared) return { solved: true, challengedOn };
+
+    await clickVerify(page, 1, step, signal, async () => {
+      const next = await read();
+      if (next?.block?.kind === "denial") throw new AccessDenied(next.block);
+      if (next?.block) challengedOn = next.response;
+      return next?.block !== undefined;
+    });
+
+    const next = await read();
+    if (!next) return { solved: true, challengedOn };
+    state = next;
+    if (state.block) {
+      challengedOn = state.response;
+      announced = true;
+    }
   }
+}
+
+/**
+ * Upstream waits for the challenge document to be replaced after the markers clear, so a
+ * redirect that lands just after the challenge is not captured as the response.
+ */
+async function waitForReplacement(
+  page: Page, documents: Awaited<ReturnType<typeof trackDocuments>>, step: Step, initial: Response | undefined,
+) {
+  if (!initial) return false;
+  const deadline = Date.now() + config.browserWaitTimeoutMs;
+  while (Date.now() < deadline) {
+    const current = await documents.current();
+    if (current && current !== initial) return true;
+    await step(page.waitForTimeout(100));
+  }
+  return false;
 }
 
 /**
@@ -598,14 +677,14 @@ export async function navigate(context: BrowserContext, req: Navigation, signal:
       ? load(page, req.url, step)
       : submit(page, req.url, req.postData, strict, step));
     // Upstream's tabs_till_verify applies to GET only; POST ignores it.
-    const solveCaptcha = req.tabsTillVerify !== undefined && req.postData === undefined;
+    const solveEmbeddedTurnstile = req.tabsTillVerify !== undefined && req.postData === undefined;
     let turnstileToken: string | null = null;
     let initialChallenge: Response | undefined;
     if (strict) {
       // Upstream navigates, sets cookies for the page it landed on (after redirects), then loads again.
       await open();
       // Upstream solves the CAPTCHA before installing input cookies and reloading.
-      if (solveCaptcha) {
+      if (solveEmbeddedTurnstile) {
         initialChallenge = await challengeBeforeSolve(page, documents, step);
         turnstileToken = await solveTurnstile(page, req.tabsTillVerify!, step, signal);
       }
@@ -617,25 +696,32 @@ export async function navigate(context: BrowserContext, req: Navigation, signal:
     } else {
       if (req.cookies.length) await step(context.addCookies(req.cookies));
       await open();
-      if (solveCaptcha) {
+      if (solveEmbeddedTurnstile) {
         initialChallenge = await challengeBeforeSolve(page, documents, step);
         turnstileToken = await solveTurnstile(page, req.tabsTillVerify!, step, signal);
       }
     }
     // Settle any navigation the page itself started (e.g. meta refresh) without solving anything.
     await step(page.waitForLoadState("load"));
-    // Upstream waits for a detected challenge to clear before waiting or capturing anything.
+    // Upstream waits out a detected challenge for every request, GET and POST, before capturing.
     let challengeSolved = false;
     let challengedResponse: Response | undefined;
-    if (solveCaptcha) {
-      const watch = await waitForChallenge(page, documents, step, signal, initialChallenge);
-      challengeSolved = watch.solved;
+    let challenge = initialChallenge;
+    for (;;) {
+      const watch = await waitForChallenge(page, documents, step, signal, challenge);
+      if (!watch.solved) break;
+      challengeSolved = true;
       challengedResponse = watch.challengedOn;
+      if (!(await waitForReplacement(page, documents, step, challengedResponse))) break;
+      challenge = undefined; // the replacement may itself be a challenge
     }
     if (!req.returnOnlyCookies && req.waitInSeconds) {
       await step(page.waitForTimeout(Math.min(req.waitInSeconds * 1000, MAX_DEADLINE_MS)));
     }
     // The challenge or the wait may have let the page navigate; report the document it settled on.
+    // Check for an HTTP document first: a stalled blob:/data: page would otherwise hold this wait.
+    const pending = await readBlock(page, documents, step);
+    if (!pending) throw new Error("Chrome returned no document response.");
     await step(page.waitForLoadState("load"));
     const url = page.url();
     const response = await documents.current();

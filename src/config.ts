@@ -113,7 +113,7 @@ export function loadConfig(env: Env = process.env) {
   if (captchaSolver && captchaSolver !== "none") {
     warnings.push(
       `CAPTCHA_SOLVER=${JSON.stringify(env.CAPTCHA_SOLVER?.trim())} is accepted for compatibility, but FlareSolverr v3.5.2 has no working external captcha solvers. ` +
-      "Turnstile is solved only when a request sets 'tabs_till_verify'.",
+      "Embedded Turnstile tokens are returned only when a request sets 'tabs_till_verify'.",
     );
   }
   const proxyUrl = env.PROXY_URL || undefined;

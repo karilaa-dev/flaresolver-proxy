@@ -41,9 +41,9 @@ const firstLine = (error: unknown) => redactText((error instanceof Error ? error
 
 /**
  * TEST_URL self-test: one ordinary GET navigation in a throwaway context under a fixed deadline
- * (DEFAULT_TIMEOUT_MS) via PROXY_URL if set. No cookies, waits or challenge handling (a Cloudflare
- * challenge is reported as a failure by the renderer); the context is always closed. Any HTTP status
- * means Chrome can load pages; status >= 400 is a warning for the caller.
+ * (DEFAULT_TIMEOUT_MS) via PROXY_URL if set. No cookies, waits or HTML; challenge handling follows
+ * the renderer. The context is always closed. Any HTTP status means Chrome can load pages; status
+ * >= 400 is a warning for the caller.
  */
 export async function selfTest(url: string, options: SelfTestOptions = {}): Promise<SelfTestResult> {
   const {
@@ -102,11 +102,17 @@ export async function runStartupSelfTest(url: string, options: SelfTestOptions =
   return true;
 }
 
-/** Without TEST_URL: a non-fatal CDP probe (no page, no network traffic) so a missing Chrome shows up in the log. */
+/** A non-fatal startup CDP probe: Chrome reachability, version and the headless warning. */
 export async function probeChrome(probe: (signal: AbortSignal) => Promise<{ userAgent: string; product?: string }> = browserInfo) {
   try {
     const info = await probe(AbortSignal.timeout(10000));
     log.info(`Chrome ${info.product ? `(${info.product}) ` : ""}at ${redactUrl(config.chromeEndpoint)}; User-Agent: ${info.userAgent}`);
+    if (/HeadlessChrome/i.test(info.userAgent)) {
+      log.warn(
+        "Chrome is running headless. Cloudflare and similar anti-bot challenges often refuse headless browsers; " +
+        "use a headful Chrome under a virtual display (as upstream FlareSolverr does) for those sites.",
+      );
+    }
     return true;
   } catch (error) {
     log.warn(`Chrome is not reachable at ${redactUrl(config.chromeEndpoint)} yet: ${firstLine(error)}. Requests will fail until it is.`);
