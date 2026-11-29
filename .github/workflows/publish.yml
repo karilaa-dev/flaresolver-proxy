@@ -10,9 +10,6 @@ on:
 
 permissions: {}
 
-env:
-  IMAGE: ghcr.io/karilaa-dev/flaresolver-proxy
-
 jobs:
   publish:
     runs-on: avrea-ubuntu-latest-2-vcpu
@@ -20,11 +17,10 @@ jobs:
     permissions:
       contents: read
       packages: write
-    # One run per ref at a time. For main, a newer push cancels the older run, so an old
-    # commit can never finish after a new one. Releases each get their own group.
+    # Serialize writes to each moving tag while retaining queued version builds.
     concurrency:
-      group: publish-${{ github.event_name == 'release' && format('release-{0}', github.event.release.tag_name) || 'main' }}
-      cancel-in-progress: ${{ github.event_name == 'push' }}
+      group: publish-image-${{ github.event_name }}
+      queue: max
     steps:
       - name: Resolve image tag
         id: tag
@@ -42,6 +38,7 @@ jobs:
             echo "::error::release tag '$tag' is reserved"; exit 1
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
 
       # For a release this checks out the tagged commit (GITHUB_SHA of the release event).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -60,36 +57,46 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      # A re-run of an old main run must not overwrite :main with a stale commit.
-      - name: Check main still points at this commit
-        if: github.event_name == 'push'
-        id: fresh
+      - name: Select tags for this build
+        id: publish
         env:
-          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          IMAGE: ${{ steps.tag.outputs.image }}
         run: |
           set -euo pipefail
-          head=$(git ls-remote "https://github.com/$REPO.git" refs/heads/main | cut -f1)
-          if [ "$head" = "$GITHUB_SHA" ]; then echo "push=true" >> "$GITHUB_OUTPUT"
-          else echo "::notice::main moved to $head; not publishing $GITHUB_SHA"; echo "push=false" >> "$GITHUB_OUTPUT"; fi
+          tags="$IMAGE:$TAG"
+          if [[ "$EVENT" == push ]]; then
+            head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+            if [[ "$head" != "$GITHUB_SHA" ]]; then
+              echo "::notice::Skipping superseded main commit $GITHUB_SHA"
+              exit 0
+            fi
+          else
+            # Include prereleases and backports. Publication date determines which image is latest.
+            newest=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              | jq -er '[.[][] | select(.draft == false)] | max_by([.published_at, .id]).tag_name')
+            if [[ "$newest" == "$TAG" ]]; then tags+=",$IMAGE:latest"; fi
+          fi
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        if: github.event_name == 'release' || steps.fresh.outputs.push == 'true'
+        if: steps.publish.outputs.tags != ''
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push
-        if: github.event_name == 'release' || steps.fresh.outputs.push == 'true'
+        if: steps.publish.outputs.tags != ''
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           target: runtime
           platforms: linux/amd64
           push: true
-          tags: |
-            ${{ env.IMAGE }}:${{ steps.tag.outputs.tag }}
-            ${{ github.event_name == 'release' && format('{0}:latest', env.IMAGE) || '' }}
+          tags: ${{ steps.publish.outputs.tags }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
