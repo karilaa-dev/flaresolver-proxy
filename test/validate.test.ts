@@ -56,6 +56,7 @@ describe("parseCommand", () => {
     expect(nav({ tabs_till_verify: "2" }).nav.tabsTillVerify).toBe(2);
     expect(nav({ tabs_till_verify: 0 }).nav.tabsTillVerify).toBe(0);
     expect(nav({ tabs_till_verify: null }).nav.tabsTillVerify).toBeUndefined();
+    expect(nav({ tabs_till_verify: " " }).nav.tabsTillVerify).toBeUndefined();
     bad({ cmd: "request.get", url: "https://x", tabs_till_verify: 1.5 }, /non-negative integer/);
     bad({ cmd: "request.get", url: "https://x", tabs_till_verify: -1 }, /non-negative integer/);
     bad({ cmd: "request.get", url: "https://x", tabs_till_verify: "soon" }, /tabs_till_verify/);

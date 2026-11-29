@@ -182,6 +182,30 @@ describe.skipIf(!enabled)("integration", () => {
                 });
               </script></body></html>`,
               { status: 403, headers: { "content-type": "text/html", ...cf } });
+          case "/turnstile-navigate":
+            // The widget submits the form as soon as verification succeeds.
+            return html(`<input name="cf-turnstile-response" type="hidden" value="">
+              <script>
+                document.addEventListener("keydown", event => {
+                  if (event.code === "Space" || event.key === " ") location.href = "/page";
+                });
+              </script>`);
+          case "/challenge-self-clears": {
+            // A challenge whose markers disappear without interaction during BROWSER_WAIT_TIMEOUT.
+            return new Response(`<!DOCTYPE html><html><head><title>Just a moment...</title>
+              <script>(function(){window._cf_chl_opt = {cType: 'managed'};
+              var s = document.createElement('script'); s.src = '/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1?ray=8f';
+              document.head.appendChild(s);}());</script></head><body>
+              <div id="challenge-error-text">Enable JavaScript and cookies to continue</div>
+              <script>
+                setTimeout(() => {
+                  document.title = "cleared by itself";
+                  document.getElementById("challenge-error-text")?.remove();
+                  document.querySelectorAll("script").forEach(s => s.remove());
+                }, 250);
+              </script></body></html>`,
+              { status: 403, headers: { "content-type": "text/html", ...cf } });
+          }
           case "/ddos-guard":
             return new Response(`<!DOCTYPE html><html><head><title>DDoS-Guard</title></head><body>
               <script src="/.well-known/ddos-guard/check?context=free_splash"></script>Checking your browser</body></html>`,
@@ -574,6 +598,16 @@ describe.skipIf(!enabled)("integration", () => {
       expect(body.solution.turnstile_token).toBe("token-second");
     }, 40000);
 
+    test("a navigation triggered by the widget still captures the destination", async () => {
+      const { http, body } = await v1({
+        cmd: "request.get", url: `${base}/turnstile-navigate`, tabs_till_verify: 0, maxTimeout: 30000,
+      });
+      expect(http).toBe(200);
+      expect(body.solution.url).toBe(`${base}/page`);
+      expect(body.solution.turnstile_token).toBeNull();
+      expect(body.solution.response).toContain('id="cookie"');
+    }, 40000);
+
     test("a detected Cloudflare challenge is waited out and reported as solved", async () => {
       const { http, body } = await v1({
         cmd: "request.get", url: `${base}/turnstile-challenge`, tabs_till_verify: 1, maxTimeout: 45000,
@@ -585,6 +619,18 @@ describe.skipIf(!enabled)("integration", () => {
       expect(body.solution.response).toContain("<title>solved</title>");
       expect(body.solution.response).not.toContain("challenge-error-text");
     }, 60000);
+
+    test("a challenge that clears during the wait is not clicked", async () => {
+      const started = Date.now();
+      const { http, body } = await v1({
+        cmd: "request.get", url: `${base}/challenge-self-clears`, tabs_till_verify: 1, maxTimeout: 30000,
+      });
+      expect(http).toBe(200);
+      expect(body.message).toBe("Challenge solved!");
+      expect(body.solution.response).toContain("cleared by itself");
+      // The click path pauses 8 seconds; polling must return as soon as the markers disappear.
+      expect(Date.now() - started).toBeLessThan(5000);
+    }, 40000);
   });
 
   test("disableMedia blocks media and survives a deadline with routes pending", async () => {

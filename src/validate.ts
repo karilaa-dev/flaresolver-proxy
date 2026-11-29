@@ -34,7 +34,7 @@ function bool(body: Body, key: string, fallback = false, where = `'${key}'`) {
 
 /** Numbers; numeric strings are accepted, as upstream coerces them with int(). */
 function number(value: unknown, where: string): number | undefined {
-  if (!present(value) || value === "") return undefined;
+  if (!present(value) || (typeof value === "string" && value.trim() === "")) return undefined;
   const n = typeof value === "string" ? Number(value.trim()) : value;
   if (typeof n !== "number" || !Number.isFinite(n)) throw new BadRequest(`${where} must be a number.`);
   return n;
