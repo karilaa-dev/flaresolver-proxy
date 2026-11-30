@@ -9,7 +9,7 @@
   <Privileged>false</Privileged>
   <Support>https://github.com/karilaa-dev/flaresolver-proxy/issues</Support>
   <Project>https://github.com/karilaa-dev/flaresolver-proxy</Project>
-  <Overview>FlareSolverr-compatible /v1 API that renders pages with an existing Chrome (for example Karakeep's) over the Chrome DevTools Protocol. It does not bundle Chrome. It waits out Cloudflare and DDoS-Guard verification challenges like FlareSolverr for every request, and returns embedded Turnstile tokens when a request sets tabs_till_verify. Adapter-owned contexts normalize Karakeep's HeadlessChrome user agent without changing Karakeep's own tabs; some challenges can still depend on the browser, network or source IP. Access-denial pages are reported as errors. The API has no authentication: expose it only on a trusted network. The default tag follows published releases. Use :v0.9 to pin that release.</Overview>
+  <Overview>FlareSolverr-compatible /v1 API that renders pages with an existing Chrome (for example Karakeep's) over the Chrome DevTools Protocol. It does not bundle Chrome. It waits out Cloudflare and DDoS-Guard verification challenges like FlareSolverr for every request, and returns embedded Turnstile tokens when a request sets tabs_till_verify. Adapter-owned contexts normalize Karakeep's HeadlessChrome user agent without changing Karakeep's own tabs; some challenges can still depend on the browser, network or source IP. Access-denial pages are reported as errors. The API has no authentication: expose it only on a trusted network. The default tag follows published releases. Use :v0.10.0 to pin that release.</Overview>
   <Category>Tools: Network:Proxy</Category>
   <WebUI/>
   <TemplateURL>https://raw.githubusercontent.com/karilaa-dev/flaresolver-proxy/main/unraid/flaresolver-proxy.xml</TemplateURL>
@@ -24,5 +24,7 @@
   <Config Name="Max concurrency" Target="MAX_CONCURRENCY" Default="2" Mode="" Description="Pages rendered at once; extra requests queue." Type="Variable" Display="advanced" Required="false" Mask="false">2</Config>
   <Config Name="Max sessions" Target="MAX_SESSIONS" Default="10" Mode="" Description="Named sessions that can exist at once." Type="Variable" Display="advanced" Required="false" Mask="false">10</Config>
   <Config Name="Default timeout (ms)" Target="DEFAULT_TIMEOUT_MS" Default="60000" Mode="" Description="Deadline for requests without maxTimeout." Type="Variable" Display="advanced" Required="false" Mask="false">60000</Config>
+  <Config Name="Prometheus exporter" Target="PROMETHEUS_ENABLED" Default="false" Mode="" Description="true serves upstream's Prometheus metrics on the exporter port." Type="Variable" Display="advanced" Required="false" Mask="false">false</Config>
+  <Config Name="Exporter port" Target="8192" Default="8192" Mode="tcp" Description="Prometheus exporter (only with PROMETHEUS_ENABLED=true)." Type="Port" Display="advanced" Required="false" Mask="false">8192</Config>
   <Config Name="Log level" Target="LOG_LEVEL" Default="info" Mode="" Description="debug, info, warning or error." Type="Variable" Display="advanced" Required="false" Mask="false">info</Config>
 </Container>

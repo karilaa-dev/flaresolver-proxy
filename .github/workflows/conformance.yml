@@ -1,16 +1,19 @@
 name: Conformance
 
-# Paired comparison with the pinned upstream FlareSolverr v3.5.2 image (scripts/conformance.sh).
-# Both services load only fixtures served by the runner itself; no third-party site is contacted.
-# Chrome for the adapter is the pinned headless-shell image, the adapter runs in strict mode.
+# Live Chrome checks for the working tree: the integration suite and the paired comparison with the
+# pinned upstream FlareSolverr v3.5.2 image (scripts/conformance.sh), with the adapter run in both
+# runtime modes (FLARESOLVERR_STRICT_COMPAT=true and the default). Both services load only fixtures
+# and proxy stubs served by the runner itself; no third-party site is contacted. Chrome for the adapter
+# is the pinned headless-shell image. The publish workflow runs the same script on the built image.
 on:
   pull_request:
   workflow_dispatch:
     inputs:
-      strict:
-        description: Also compare strict-compatibility fields (messages, status, headers, field sets)
-        type: boolean
-        default: true
+      modes:
+        description: Adapter runtime modes to compare with upstream
+        type: choice
+        options: ["strict default", "strict", "default"]
+        default: "strict default"
 
 permissions: {}
 
@@ -22,7 +25,7 @@ jobs:
   conformance:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: avrea-ubuntu-latest-2-vcpu
-    timeout-minutes: 20
+    timeout-minutes: 40
     permissions:
       contents: read
     steps:
@@ -37,18 +40,19 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile --ignore-scripts
 
-      - name: Paired conformance suite
+      - name: Live integration and paired conformance
         env:
           CONFORMANCE_CHROME: container
-          CONFORMANCE_STRICT: ${{ (github.event_name != 'workflow_dispatch' || inputs.strict) && '1' || '0' }}
-          CONFORMANCE_REPORT: ${{ runner.temp }}/conformance-report.json
+          CONFORMANCE_MODES: ${{ inputs.modes || 'strict default' }}
+          CONFORMANCE_INTEGRATION: "1"
+          CONFORMANCE_REPORT_DIR: ${{ runner.temp }}/conformance
         run: scripts/conformance.sh
 
-      - name: Upload report
+      - name: Upload reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: conformance-report
-          path: ${{ runner.temp }}/conformance-report.json
+          name: conformance-reports
+          path: ${{ runner.temp }}/conformance/*.json
           if-no-files-found: ignore
           retention-days: 14

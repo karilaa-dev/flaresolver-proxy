@@ -173,3 +173,96 @@ describe("strict compatibility envelope", () => {
     }
   });
 });
+
+describe("routing like Bottle", () => {
+  test("paths are percent-decoded before routing; 404s name the decoded path in Python's repr", async () => {
+    expect((await call("/%68ealth")).body).toEqual({ status: "ok" });
+    expect((await call("/this%20path")).body).toEqual({ error: "Not found: '/this path'", status_code: 404 });
+    expect((await call("/it's")).body.error).toBe(`Not found: "/it's"`);
+    expect((await call("/caf%C3%A9")).body.error).toBe("Not found: '/café'");
+    expect((await call("/health/")).http).toBe(404);
+  });
+
+  test("HEAD is answered as GET; other methods get 405 with the route's Allow", async () => {
+    expect((await handle(new Request("http://local/health", { method: "HEAD" }))).status).toBe(200);
+    expect((await handle(new Request("http://local/v1", { method: "HEAD" }))).headers.get("allow")).toBe("POST");
+    expect((await call("/", { method: "OPTIONS" })).headers.get("allow")).toBe("GET, HEAD");
+  });
+});
+
+describe("strict HTTP contract (FLARESOLVERR_STRICT_COMPAT)", () => {
+  const strictly = async <T>(run: () => Promise<T>) => {
+    const saved = config.strictCompat;
+    config.strictCompat = true;
+    try {
+      return await run();
+    } finally {
+      config.strictCompat = saved;
+    }
+  };
+  const raw = async (body: string | Uint8Array<ArrayBuffer>, contentType = "application/json") => {
+    const res = await handle(new Request("http://local/v1", { method: "POST", headers: { "Content-Type": contentType }, body }));
+    return { http: res.status, type: res.headers.get("content-type"), text: await res.text() };
+  };
+
+  test("malformed and oversized JSON are Bottle errors reported by upstream's error plugin", () => strictly(async () => {
+    expect(await raw("{")).toEqual({ http: 500, type: "application/json", text: JSON.stringify({ error: "(400, 'Invalid JSON')" }) });
+    expect(JSON.parse((await raw(new Uint8Array([0x7b, 0xff, 0x7d]))).text)).toEqual({ error: "(400, 'Invalid JSON')" });
+    const big = JSON.stringify({ cmd: "sessions.list", padding: "o".repeat(110_000) });
+    expect(await raw(big)).toMatchObject({ http: 500, text: JSON.stringify({ error: "(413, 'Request entity too large')" }) });
+    const limit = JSON.stringify({ cmd: "sessions.list", p: "" });
+    const fits = JSON.stringify({ cmd: "sessions.list", p: "o".repeat(102_400 - limit.length) });
+    expect(fits.length).toBe(102_400);
+    expect((await raw(fits)).http).toBe(200);
+    // Non-JSON content types are not read at all: an empty command.
+    expect(JSON.parse((await raw(big, "text/plain")).text).message).toBe("Error: Request parameter 'cmd' is mandatory.");
+  }));
+
+  test("falsy JSON is an empty command; other non-objects fail with an {error} body", () => strictly(async () => {
+    for (const body of ["false", "null", "0", '""', "[]", "{}", ""]) {
+      const r = await raw(body);
+      expect(r.http).toBe(500);
+      expect(JSON.parse(r.text)).toMatchObject({ status: "error", message: "Error: Request parameter 'cmd' is mandatory.", version: "3.5.2" });
+    }
+    for (const body of ["true", "5", '"abc"', '[{"cmd":"sessions.list"}]']) {
+      expect(JSON.parse((await raw(body)).text)).toEqual({ error: "Request body must be a JSON object." });
+    }
+    // Bottle compares the media type exactly (lower-cased, not trimmed).
+    expect(JSON.parse((await raw('{"cmd":"sessions.list"}', "Application/JSON; charset=utf-8")).text).status).toBe("ok");
+    expect(JSON.parse((await raw('{"cmd":"sessions.list"}', "application/json ; x=y")).text).message).toBe("Error: Request parameter 'cmd' is mandatory.");
+  }));
+
+  test("routing errors list the route's methods as Bottle does", () => strictly(async () => {
+    const health = await call("/health", { method: "POST" });
+    expect(health).toMatchObject({ http: 405, body: { error: "Method not allowed.", status_code: 405 } });
+    expect(health.headers.get("allow")).toBe("GET");
+    expect(health.headers.get("content-type")).toBe("application/json");
+    expect(health.headers.get("x-adapter")).toBe(`karakeep-flaresolverr/${adapterVersion}`);
+  }));
+
+  test("controller validation before any browser work", () => strictly(async () => {
+    expect((await v1({ cmd: "sessions.list", maxTimeout: "x" })).body.message).toBe("Error: invalid literal for int() with base 10: 'x'");
+    expect((await v1({ cmd: "request.post" })).body.message).toBe("Error: Request parameter 'postData' is mandatory in 'request.post' command.");
+    expect((await v1({ cmd: "request.get", url: "http://x/", waitInSeconds: "1" })).body.message)
+      .toBe("Error: Error solving the challenge. '>' not supported between instances of 'str' and 'int'");
+  }));
+
+  test("Prometheus counting follows upstream's exporter", () => strictly(async () => {
+    const enabled = config.prometheusEnabled;
+    config.prometheusEnabled = true;
+    const count = (domain: string, result: string) =>
+      Number(render().match(new RegExp(`^flaresolverr_request_total\\{domain="${domain}",result="${result}"\\} (\\S+)$`, "m"))?.[1] ?? 0);
+    try {
+      const before = { none: count("None", "error"), unknown: count("unknown", "error"), list: count("unknown", "unknown") };
+      await v1({ cmd: "sessions.list" });
+      await raw("cmd=sessions.list", "text/plain"); // upstream's exporter fails on a non-JSON body: not counted
+      await raw("{"); // a Bottle error: not counted
+      await v1({ cmd: "request.get", url: "bad_url" }); // urllib finds no host: the label is "None"
+      expect(count("unknown", "unknown")).toBe(before.list + 1);
+      expect(count("None", "error")).toBe(before.none + 1);
+      expect(count("unknown", "error")).toBe(before.unknown);
+    } finally {
+      config.prometheusEnabled = enabled;
+    }
+  }));
+});

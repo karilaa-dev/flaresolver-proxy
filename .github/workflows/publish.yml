@@ -1,8 +1,11 @@
 name: Publish image
 
 # main pushes publish :main. A published GitHub Release publishes its exact tag (for
-# example :v0.9) and :latest from the same build. Every tag is a linux/amd64 + linux/arm64 index;
-# both platforms are smoke-tested before login, so a failure on either publishes neither.
+# example :v0.10.0) and :latest from the same build. Every tag is a linux/amd64 + linux/arm64 index;
+# both platforms are smoke-tested before login, so a failure on either publishes neither. The
+# amd64 image must also pass a live startup check, the live integration suite and the paired
+# conformance comparison (both runtime modes) against pinned Chrome and upstream images and
+# runner-local fixtures before login.
 on:
   push:
     branches: [main]
@@ -14,7 +17,7 @@ permissions: {}
 jobs:
   publish:
     runs-on: avrea-ubuntu-latest-2-vcpu
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions:
       contents: read
       packages: write
@@ -95,6 +98,34 @@ jobs:
         env:
           SMOKE_EMULATION: qemu-user
         run: scripts/smoke-image.sh flaresolver-proxy-smoke:arm64 linux/arm64
+
+      # Live Chrome gates for the candidate: the same script as the Conformance workflow, with the
+      # built amd64 image as the adapter. Chrome and upstream are pinned by digest; only fixtures the
+      # runner serves are navigated. Nothing here has registry credentials.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.3
+
+      - name: Install test dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Live startup, integration and paired conformance (linux/amd64 image)
+        env:
+          CONFORMANCE_CHROME: container
+          CONFORMANCE_ADAPTER_IMAGE: flaresolver-proxy-smoke:amd64
+          CONFORMANCE_MODES: strict default
+          CONFORMANCE_INTEGRATION: "1"
+          CONFORMANCE_REPORT_DIR: ${{ runner.temp }}/conformance
+        run: scripts/conformance.sh
+
+      - name: Upload conformance reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: publish-conformance-reports
+          path: ${{ runner.temp }}/conformance/*.json
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Select tags for this build
         id: publish

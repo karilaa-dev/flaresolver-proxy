@@ -68,6 +68,26 @@ describe("TZ", () => {
   });
 });
 
+describe("numeric settings", () => {
+  test("whitespace is ignored and blank means unset, never zero", () => {
+    expect(loadConfig({ PORT: " " }).port).toBe(8191);
+    expect(loadConfig({ PORT: " 8200 " }).port).toBe(8200);
+    expect(loadConfig({ PROMETHEUS_PORT: "\t" }).prometheusPort).toBe(8192);
+    expect(loadConfig({ BROWSER_WAIT_TIMEOUT: "  " }).browserWaitTimeoutMs).toBe(1000);
+    expect(loadConfig({ MAX_CONCURRENCY: " 3" }).maxConcurrency).toBe(3);
+    for (const value of ["1e3", "0x10", "1.5", "12abc", "١٢"]) {
+      expect(() => loadConfig({ MAX_SESSIONS: value })).toThrow("MAX_SESSIONS must be an integer >= 1.");
+    }
+    expect(() => loadConfig({ MAX_CONCURRENCY: "0" })).toThrow("MAX_CONCURRENCY must be an integer >= 1.");
+  });
+
+  test("IGNORE_CERTIFICATE_ERRORS is an opt-in adapter flag", () => {
+    expect(loadConfig({}).ignoreCertificateErrors).toBe(false);
+    expect(loadConfig({ IGNORE_CERTIFICATE_ERRORS: "true" }).ignoreCertificateErrors).toBe(true);
+    expect(() => loadConfig({ IGNORE_CERTIFICATE_ERRORS: "1" })).toThrow("IGNORE_CERTIFICATE_ERRORS must be 'true' or 'false'.");
+  });
+});
+
 describe("other upstream settings", () => {
   test("TEST_URL must be http(s)", () => {
     expect(loadConfig({}).testUrl).toBeUndefined();
@@ -105,6 +125,21 @@ describe("logging", () => {
     expect(formatLine(20, ["hello", { a: 1 }], at)).toBe("2026-01-02 03:04:05 INFO     hello { a: 1 }\n");
     expect(formatLine(30, ["careful"], at)).toBe("2026-01-02 03:04:05 WARNING  careful\n");
     expect(formatLine(10, ["%s=%d", "n", 3], at)).toBe("2026-01-02 03:04:05 DEBUG    n=3\n");
+  });
+
+  test("without sinks every level goes to stdout in upstream's line format", () => {
+    const write = spyOn(process.stdout, "write").mockImplementation(() => true);
+    try {
+      const logger = createLogger("debug", undefined, () => at);
+      logger.debug("d");
+      logger.warn("w %d", 2);
+      logger.error("e");
+      expect(write.mock.calls.map(args => String(args[0]))).toEqual([
+        "2026-01-02 03:04:05 DEBUG    d\n", "2026-01-02 03:04:05 WARNING  w 2\n", "2026-01-02 03:04:05 ERROR    e\n",
+      ]);
+    } finally {
+      write.mockRestore();
+    }
   });
 
   test("console logging continues and the file gets the same records, appended", () => {

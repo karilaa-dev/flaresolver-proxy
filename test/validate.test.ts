@@ -48,7 +48,9 @@ describe("parseCommand", () => {
     bad({ cmd: "request.get", url: "https://x", cookies: [{ name: "n", value: "v", sameSite: "sometimes" }] }, /sameSite/);
     bad({ cmd: "request.get", url: "https://x", cookies: [{ name: "n", value: "v", path: "a" }] }, /path/);
     expect(parseCommand({ cmd: "sessions.create", session: "a ü" })).toMatchObject({ session: "a ü" });
-    bad({ cmd: "sessions.create", session: 123 }, /session/);
+    expect(parseCommand({ cmd: "sessions.create", session: 123 })).toMatchObject({ session: 123 });
+    bad({ cmd: "sessions.create", session: true }, /'session' must be a string or a number/);
+    bad({ cmd: "sessions.create", session: ["a"] }, /'session' must be a string or a number/);
   });
 
   test("tabs_till_verify is parsed for GET and ignored for POST", () => {
@@ -125,21 +127,30 @@ describe("parseCommand", () => {
   });
 
   test("proxy: explicit, all-null (Prowlarr), empty, and invalid", () => {
-    expect(nav({ proxy: { url: "http://127.0.0.1:8888" } }).proxy).toEqual({ server: "http://127.0.0.1:8888" });
-    expect(nav({ proxy: { url: "http://p:3128", username: "u", password: "p" } }).proxy)
-      .toEqual({ server: "http://p:3128", username: "u", password: "p" });
-    expect(nav({ proxy: { url: "socks5://p:1080" } }).proxy).toEqual({ server: "socks5://p:1080" });
+    const settings = (proxy: unknown) => nav({ proxy }).proxy?.settings();
+    expect(settings({ url: "http://127.0.0.1:8888" })).toEqual({ server: "http://127.0.0.1:8888" });
+    expect(settings({ url: "http://p:3128", username: "u", password: "p" })).toEqual({ server: "http://p:3128", username: "u", password: "p" });
+    expect(settings({ url: "socks5://p:1080" })).toEqual({ server: "socks5://p:1080" });
     expect(nav({ proxy: { url: null, username: null, password: null } }).proxy).toBeUndefined();
     expect(nav({ proxy: {} }).proxy).toBeUndefined();
     expect(nav({ proxy: { url: "" } }).proxy).toBeUndefined();
     expect(nav({ proxy: null }).proxy).toBeUndefined();
-    bad({ cmd: "request.get", url: "https://x", proxy: "http://p" }, /proxy/);
-    bad({ cmd: "request.get", url: "https://x", proxy: { url: "127.0.0.1:8888" } }, /scheme/);
-    bad({ cmd: "request.get", url: "https://x", proxy: { url: "ftp://p" } }, /socks4/);
-    bad({ cmd: "request.get", url: "https://x", proxy: { url: "http://u:p@p:1" } }, /credentials/);
-    bad({ cmd: "request.get", url: "https://x", proxy: { url: "socks5://p:1", username: "u" } }, /SOCKS/);
-    bad({ cmd: "request.get", url: "https://x", proxy: { url: "http://p:1", password: 5 } }, /password/);
-    expect(parseCommand({ cmd: "sessions.create", proxy: { url: "https://p:8443" } })).toMatchObject({ proxy: { server: "https://p:8443" } });
+    const invalid = (proxy: unknown, match: RegExp) => {
+      const choice = nav({ proxy }).proxy; // parsing the command never fails on a proxy
+      expect(() => choice!.settings()).toThrow(BadRequest);
+      expect(() => choice!.settings()).toThrow(match);
+    };
+    invalid("http://p", /proxy/);
+    invalid({ url: "127.0.0.1:8888" }, /scheme/);
+    invalid({ url: "ftp://p" }, /socks4/);
+    invalid({ url: "http://u:p@p:1" }, /credentials/);
+    invalid({ url: "socks5://p:1", username: "u" }, /SOCKS/);
+    invalid({ url: "http://p:1", password: 5 }, /password/);
+    invalid({ url: 5 }, /proxy.url/);
+    const create = parseCommand({ cmd: "sessions.create", proxy: { url: "https://p:8443" } });
+    expect(create.cmd === "sessions.create" && create.proxy?.settings()).toEqual({ server: "https://p:8443" });
+    // A malformed proxy on a duplicate create or an existing session is never parsed (see server tests).
+    expect(() => parseCommand({ cmd: "sessions.create", session: "s", proxy: { url: "invalid-malformed-url" } })).not.toThrow();
   });
 
   test("sessions commands", () => {
@@ -217,20 +228,101 @@ describe("strict compatibility parsing", () => {
     const c = nav({
       cookies: [
         { name: "a", value: "1" },
-        { name: "b", value: "2", domain: ".example.com", path: "/x", secure: "true", httpOnly: 1, sameSite: "lax", expiry: "1900000000" },
+        { name: "b", value: "2", domain: ".example.com", path: "/x", secure: true, httpOnly: false, sameSite: "Lax", expiry: 1900000000 },
         { name: "c", value: "3", expires: 1900000000, size: 9, session: false, domain: "", path: "" },
+        { name: "d", value: "4", expiry: 0 },
       ],
     }).nav;
     expect(c.strict).toBe(true);
     expect(c.cookies).toEqual([]);
     expect(c.seleniumCookies).toEqual([
       { name: "a", value: "1" },
-      { name: "b", value: "2", domain: ".example.com", path: "/x", secure: true, httpOnly: true, sameSite: "Lax", expiry: 1900000000 },
+      { name: "b", value: "2", domain: ".example.com", path: "/x", secure: true, httpOnly: false, sameSite: "Lax", expiry: 1900000000 },
       { name: "c", value: "3" },
+      { name: "d", value: "4", expiry: 0 },
     ]);
-    expect(() => nav({ cookies: [{ value: "1" }] })).toThrow(/name/);
-    expect(() => nav({ cookies: [{ name: "x", value: "1", domain: 5 }] })).toThrow(/domain/);
-    expect(() => nav({ cookies: [{ name: "x", value: "1", sameSite: "sometimes" }] })).toThrow(/sameSite/);
+  }));
+
+  test("strict cookies need Selenium's exact types, with upstream's messages, before anything is navigated", () => strictly(() => {
+    const message = (cookie: unknown) => {
+      try {
+        nav({ cookies: [{ name: "ok", value: "1" }, cookie] });
+      } catch (error) {
+        expect(error).toBeInstanceOf(BadRequest);
+        return (error as Error).message;
+      }
+      throw new Error("expected a rejection");
+    };
+    const prefix = "Error solving the challenge. ";
+    expect(message({ name: "", value: "v" })).toBe(`${prefix}Cookie name cannot be empty`);
+    expect(message({ name: "  ", value: "v" })).toBe(`${prefix}Cookie name cannot be empty`);
+    expect(message({ value: "v" })).toBe(`${prefix}Message: invalid argument: missing 'name'`);
+    expect(message({ name: 5, value: "v" })).toBe(`${prefix}Message: invalid argument: missing 'name'`);
+    expect(message({ name: "n", value: 1 })).toBe(`${prefix}Message: invalid argument: missing 'value'`);
+    expect(message({ name: "n", value: "v", sameSite: "lax" })).toBe(`${prefix}Message: invalid argument: invalid 'sameSite'`);
+    expect(message({ name: "n", value: "v", sameSite: null })).toBe(`${prefix}Message: invalid argument: invalid 'sameSite'`);
+    expect(message({ name: "n", value: "v", httpOnly: "false" })).toBe(`${prefix}Message: invalid argument: invalid 'httpOnly'`);
+    expect(message({ name: "n", value: "v", secure: 1 })).toBe(`${prefix}Message: invalid argument: invalid 'secure'`);
+    expect(message({ name: "n", value: "v", path: null })).toBe(`${prefix}Message: invalid argument: invalid 'path'`);
+    expect(message({ name: "n", value: "v", domain: 5 })).toBe(`${prefix}Message: invalid argument: invalid 'domain'`);
+    for (const expiry of [1.5, "1900000000", -1, true, null]) {
+      expect(message({ name: "n", value: "v", expiry })).toBe(`${prefix}Message: invalid argument: invalid 'expiry'`);
+    }
+    expect(message("x")).toBe(`${prefix}cookies[1] must be an object.`);
+    expect(() => nav({ cookies: { name: "a" } })).toThrow(`${prefix}'cookies' must be an array.`);
+    expect(nav({ cookies: {} }).nav.seleniumCookies).toEqual([]);
+    expect(nav({ cookies: "" }).nav.seleniumCookies).toEqual([]);
+  }));
+
+  test("upstream's controller order and int() semantics for maxTimeout", () => strictly(() => {
+    const err = (body: Record<string, unknown>) => {
+      try { parseCommand(body); } catch (error) { return (error as Error).message; }
+      return "ok";
+    };
+    // maxTimeout is checked for every command, before cmd dispatch.
+    expect(err({ cmd: "sessions.list", maxTimeout: "x" })).toBe("invalid literal for int() with base 10: 'x'");
+    expect(err({ cmd: "bogus", maxTimeout: "150.9" })).toBe("invalid literal for int() with base 10: '150.9'");
+    expect(err({ maxTimeout: "x" })).toBe("Request parameter 'cmd' is mandatory.");
+    expect(err({ cmd: "sessions.list", maxTimeout: [1] })).toBe("int() argument must be a string, a bytes-like object or a real number, not 'list'");
+    expect(nav({ maxTimeout: 150.9 }).timeoutMs).toBe(150);
+    expect(nav({ maxTimeout: true }).timeoutMs).toBe(1);
+    expect(nav({ maxTimeout: false }).timeoutMs).toBe(60000);
+    expect(nav({ maxTimeout: " 2_500 " }).timeoutMs).toBe(2500);
+    expect(nav({ maxTimeout: -3 }).timeoutMs).toBe(60000);
+    expect(nav({ maxTimeout: 2 ** 40 }).timeoutMs).toBe(2 ** 31 - 1);
+    // request.post checks postData before url.
+    expect(err({ cmd: "request.post" })).toBe("Request parameter 'postData' is mandatory in 'request.post' command.");
+    expect(err({ cmd: "request.post", postData: "a=1" })).toBe("Request parameter 'url' is mandatory in 'request.post' command.");
+    expect(err({ cmd: true })).toBe("Request parameter 'cmd' = 'True' is invalid.");
+    expect(err({ cmd: ["a", 1] })).toBe("Request parameter 'cmd' = '['a', 1]' is invalid.");
+  }));
+
+  test("Python truthiness for flags and upstream's typed wait and TTL", () => strictly(() => {
+    expect(nav({ returnOnlyCookies: "false" }).nav.returnOnlyCookies).toBe(true);
+    expect(nav({ returnOnlyCookies: 0, returnScreenshot: [1] }).nav).toMatchObject({ returnOnlyCookies: false, returnScreenshot: true });
+    expect(nav({ disableMedia: "" }).nav.disableMedia).toBe(false);
+    expect(nav({ disableMedia: null }).nav.disableMedia).toBe(config.disableMedia);
+    expect(nav({ waitInSeconds: true }).nav.waitInSeconds).toBe(1);
+    expect(nav({ waitInSeconds: -2 }).nav.waitInSeconds).toBe(0);
+    expect(nav({ waitInSeconds: "" }).nav.waitInSeconds).toBe(0);
+    expect(() => nav({ waitInSeconds: "0.02" })).toThrow("Error solving the challenge. '>' not supported between instances of 'str' and 'int'");
+    // Upstream never evaluates the wait for returnOnlyCookies.
+    expect(nav({ waitInSeconds: "2", returnOnlyCookies: true }).nav.waitInSeconds).toBe(0);
+    expect(nav({ session: "s", session_ttl_minutes: -1 }).ttlMinutes).toBe(-1);
+    expect(nav({ session: "s", session_ttl_minutes: true }).ttlMinutes).toBe(1);
+    expect(() => nav({ session: "s", session_ttl_minutes: "5" }))
+      .toThrow("Error solving the challenge. unsupported type for timedelta minutes component: str");
+    // Without a session upstream never reads the TTL.
+    expect(nav({ session_ttl_minutes: "5" }).ttlMinutes).toBe(0);
+  }));
+
+  test("session IDs: strings and numbers, falsy means none, unhashable values fail as upstream", () => strictly(() => {
+    expect(nav({ session: 7142 }).session).toBe(7142);
+    expect(nav({ session: "7142" }).session).toBe("7142");
+    for (const none of [0, false, "", null]) expect(nav({ session: none }).session).toBeUndefined();
+    expect(parseCommand({ cmd: "sessions.create", session: 0 })).toMatchObject({ session: undefined });
+    expect(() => parseCommand({ cmd: "sessions.destroy", session: ["a"] })).toThrow(/^unhashable type: 'list'$/);
+    expect(() => nav({ session: { a: 1 } })).toThrow("Error solving the challenge. unhashable type: 'dict'");
   }));
 });
 
@@ -245,6 +337,11 @@ describe("upstream request.post form", () => {
     ]);
     expect(upstreamFormFields("")).toEqual([["", ""]]);
     expect(upstreamFormFields("?")).toEqual([["", ""]]);
+  });
+
+  test("a leading byte-order mark survives unquoting, as Python's utf-8 codec keeps it", () => {
+    expect(pythonUnquote("%EF%BB%BFx")).toBe("\uFEFFx");
+    expect(upstreamFormFields("a=%EF%BB%BFx&%EF%BB%BFb=1")).toEqual([["a", "\uFEFFx"], ["\uFEFFb", "1"]]);
   });
 
   test("the form page is upstream's markup, without the unescaped action", () => {

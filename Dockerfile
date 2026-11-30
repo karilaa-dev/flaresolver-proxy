@@ -39,7 +39,8 @@ COPY --chown=root:root package.json bun.lock ./
 COPY --chown=root:root src ./src
 # Files stay root-owned and read-only to the service user.
 USER bun
-EXPOSE 8191/tcp
+# 8191: the API. 8192: the optional Prometheus exporter (PROMETHEUS_ENABLED=true), as upstream's image.
+EXPOSE 8191/tcp 8192/tcp
 # Liveness only: /ready (which needs Chrome) is left for operators to probe.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD ["bun", "-e", "fetch(`http://127.0.0.1:${process.env.PORT||8191}/health`).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Runtime smoke test for a built image on one platform. No Chrome is needed: the adapter must
-# start, serve /health and /, report /ready as 503 with Chrome unreachable, answer /v1, run as a
+# start, serve /health and /, report /ready as 503 with Chrome unreachable, answer /v1, identify
+# itself in the X-Adapter header, declare upstream's ports (8191 API, 8192 exporter), run as a
 # non-root user with read-only app files, and execute Bun for the expected CPU architecture.
+# Live Chrome checks for an image are in scripts/live-image.sh.
 #
 #   scripts/smoke-image.sh IMAGE [PLATFORM]       # PLATFORM defaults to the image's, e.g. linux/arm64
 #
@@ -40,6 +42,9 @@ case "${platform#linux/}" in
   *) echo "smoke: unsupported platform $platform" >&2; exit 2 ;;
 esac
 [[ "$image_platform" == "${platform%/v8}" ]] || fail "image is $image_platform, expected $platform"
+# shellcheck disable=SC2016 # a Go template, not a shell expansion.
+ports=$("${docker[@]}" image inspect --format '{{range $p, $_ := .Config.ExposedPorts}}{{$p}} {{end}}' "$image")
+[[ "$ports" == *"8191/tcp"* && "$ports" == *"8192/tcp"* ]] || fail "image exposes '$ports', expected 8191/tcp and 8192/tcp"
 
 run_image=$image
 if [[ -n "$emulation" && "$("${docker[@]}" version -f '{{.Server.Os}}/{{.Server.Arch}}')" == "${platform%/v8}" ]]; then
@@ -109,7 +114,10 @@ check() {
 }
 root_json=$(curl -fsS -m 10 "$base/")
 check "$root_json" "r.msg === 'FlareSolverr is ready!' && r.version === '3.5.2' && r.userAgent === null" "unexpected / body"
+# Default mode adds the adapter object to /; every mode identifies the adapter in X-Adapter.
 check "$root_json" "r.adapter?.version === '$want_version'" "adapter version is not $want_version"
+header=$(curl -fsS -m 10 -o /dev/null -D - "$base/health" | tr -d '\r' | sed -n 's/^[Xx]-[Aa]dapter: //p')
+[[ "$header" == "karakeep-flaresolverr/$want_version" ]] || fail "X-Adapter is '$header', expected karakeep-flaresolverr/$want_version"
 
 ready=$(curl -sS -m 30 -o /dev/null -w '%{http_code}' "$base/ready")
 [[ "$ready" == 503 ]] || fail "/ready returned $ready without Chrome, expected 503"
