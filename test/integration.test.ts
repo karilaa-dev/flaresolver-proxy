@@ -1225,6 +1225,30 @@ describe.skipIf(!enabled)("integration", () => {
       }
     }));
 
+    test("strict: a fragment change preserves a document loaded between requests", () => strictly(async () => {
+      const session = `idle-redirect-${crypto.randomUUID()}`;
+      try {
+        const first = await v1({ cmd: "request.get", session, url: `${base}/page` });
+        expect(first.http).toBe(200);
+        const { inSession, sessionContext } = await import("../src/browser");
+        const context = await inSession(session, () => sessionContext(session, 0, new AbortController().signal, { create: () => undefined }));
+        const [tab] = context.pages();
+        hits.length = 0;
+        await Promise.all([
+          tab.waitForURL(`${base}/state`, { waitUntil: "load" }),
+          tab.evaluate(url => { location.href = url; }, `${base}/state`),
+        ]);
+        const token = await tab.locator("#token").textContent();
+        const fragment = await v1({ cmd: "request.get", session, url: `${base}/state#idle` });
+        expect(fragment.http).toBe(200);
+        expect(fragment.body.solution.url).toBe(`${base}/state#idle`);
+        expect(fragment.body.solution.response).toContain(`<p id="token">${token}</p>`);
+        expect(hitsFor("/state")).toHaveLength(1);
+      } finally {
+        await v1({ cmd: "sessions.destroy", session });
+      }
+    }));
+
     test("strict: waitInSeconds reports the URL before the wait with the HTML and cookies after it", () => strictly(async () => {
       const session = `wait-redirect-${crypto.randomUUID()}`;
       try {

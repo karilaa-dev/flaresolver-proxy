@@ -338,61 +338,96 @@ const withoutHash = (url: string) => url.split("#")[0];
 const isDocumentCandidate = (status: number) => !redirects.has(status) && status !== 204 && status !== 205;
 
 type Step = <T>(work: Promise<T>) => Promise<T>;
-type Documents = Awaited<ReturnType<typeof trackDocuments>>;
-
-/** The document a session tab showed when its last request ended, by loader. */
-const lastDocuments = new WeakMap<Page, { loaderId: string; response: Response }>();
+type Documents = { current: () => Promise<Response | undefined> };
+type DocumentTracker = Awaited<ReturnType<typeof trackDocuments>>;
+const sessionDocumentTrackers = new WeakMap<Page, DocumentTracker>();
+const documentHistoryLimit = 32;
 
 /** Match the final main-frame loader to the HTTP response that supplied its document.
  * A history or fragment update keeps the loader. A networkless document gets a different one. */
 async function trackDocuments(page: Page, cdp: CDPSession, step: Step) {
   const { frameTree } = await step(cdp.send("Page.getFrameTree"));
-  // These event streams can arrive in either order. Preserve response order for repeated
-  // visits to the same URL, so an uncommitted request cannot overwrite the active response.
-  const documents = new Map<string, { loaders: string[]; responses: Response[] }>();
-  const entry = (url: string) => {
+  // These event streams can arrive in either order. Match each URL in response order,
+  // then index the result by loader. Bound the history for tabs that live across requests.
+  type Pending = { loaders: string[]; responses: Response[] };
+  const pending = new Map<string, Pending>();
+  const documents = new Map<string, Response>();
+  const record = (url: string, add: (waiting: Pending) => void) => {
     const key = withoutHash(url);
-    let item = documents.get(key);
-    if (!item) {
-      item = { loaders: [], responses: [] };
-      documents.set(key, item);
+    const waiting = pending.get(key) ?? { loaders: [], responses: [] };
+    add(waiting);
+    if (waiting.loaders.length && waiting.responses.length) {
+      documents.set(waiting.loaders.shift()!, waiting.responses.shift()!);
+      if (documents.size > documentHistoryLimit) documents.delete(documents.keys().next().value!);
     }
-    return item;
+    if (waiting.loaders.length || waiting.responses.length) {
+      if (waiting.loaders.length > documentHistoryLimit) waiting.loaders.shift();
+      if (waiting.responses.length > documentHistoryLimit) waiting.responses.shift();
+      pending.set(key, waiting);
+      if (pending.size > documentHistoryLimit) pending.delete(pending.keys().next().value!);
+    } else {
+      pending.delete(key);
+    }
   };
-  // A same-document (fragment) navigation keeps the previous request's document and response.
-  const previous = lastDocuments.get(page);
-  if (previous) {
-    const item = entry(previous.response.url());
-    item.loaders.push(previous.loaderId);
-    item.responses.push(previous.response);
-  }
   const onResponse = (response: Response) => {
     const request = response.request();
     if (request.isNavigationRequest() && request.frame() === page.mainFrame() && /^https?:/.test(response.url()) && isDocumentCandidate(response.status())) {
-      entry(response.url()).responses.push(response);
+      record(response.url(), waiting => waiting.responses.push(response));
     }
   };
-  cdp.on("Network.responseReceived", event => {
+  const onCdpResponse = (event: {
+    type?: string; requestId: string; loaderId: string; frameId?: string; response: { url: string; status: number };
+  }) => {
     if (event.type === "Document" && event.requestId === event.loaderId && event.frameId === frameTree.frame.id
         && /^https?:/.test(event.response.url) && isDocumentCandidate(event.response.status)) {
-      entry(event.response.url).loaders.push(event.loaderId);
+      record(event.response.url, waiting => waiting.loaders.push(event.loaderId));
     }
-  });
-  await step(cdp.send("Network.enable"));
-  page.on("response", onResponse);
-  return {
-    async current() {
-      const { frameTree: current } = await step(cdp.send("Page.getFrameTree"));
-      for (const { loaders, responses } of documents.values()) {
-        const index = loaders.indexOf(current.frame.loaderId);
-        if (index !== -1 && responses[index]) {
-          lastDocuments.set(page, { loaderId: current.frame.loaderId, response: responses[index] });
-          return responses[index];
-        }
-      }
-    },
-    stop() { page.off("response", onResponse); },
   };
+  const stop = () => {
+    cdp.off("Network.responseReceived", onCdpResponse);
+    page.off("response", onResponse);
+  };
+  cdp.on("Network.responseReceived", onCdpResponse);
+  page.on("response", onResponse);
+  try {
+    await step(cdp.send("Network.enable"));
+  } catch (error) {
+    stop();
+    throw error;
+  }
+  return {
+    async current(read: Step) {
+      const { frameTree: current } = await read(cdp.send("Page.getFrameTree"));
+      return documents.get(current.frame.loaderId);
+    },
+    stop,
+  };
+}
+
+/** Observe strict session tabs between requests, independently of request-scoped media blocking. */
+async function trackSessionDocuments(context: BrowserContext, page: Page, step: Step) {
+  const existing = sessionDocumentTrackers.get(page);
+  if (existing) return existing;
+  const attaching = context.newCDPSession(page);
+  const detach = () => settle(attaching.then(cdp => cdp.detach()));
+  try {
+    const tracker = await trackDocuments(page, await step(attaching), step);
+    const close = () => {
+      sessionDocumentTrackers.delete(page);
+      tracker.stop();
+      void detach();
+    };
+    if (page.isClosed()) close();
+    else {
+      sessionDocumentTrackers.set(page, tracker);
+      page.once("close", close);
+    }
+    return tracker;
+  } catch (error) {
+    // Also detach a session that only became available after the request gave up.
+    void detach();
+    throw error;
+  }
 }
 
 /**
@@ -865,15 +900,19 @@ export async function navigate(context: BrowserContext, req: Navigation, signal:
   const strict = req.strict === true;
   const step: Step = work => abortable(signal, work);
   const page = persistent ? await sessionTab(context, signal) : await openTab(context, signal);
-  let documents: Documents | undefined;
+  let stopTracking: (() => void) | undefined;
   const attaching = context.newCDPSession(page);
   let succeeded = false;
   try {
     signal.throwIfAborted();
     const cdp = await step(attaching);
-    documents = await trackDocuments(page, cdp, step);
+    const keepTracking = persistent && strict;
+    const tracker = keepTracking ? await trackSessionDocuments(context, page, step) : await trackDocuments(page, cdp, step);
+    if (!keepTracking) stopTracking = tracker.stop;
+    const documents = { current: () => tracker.current(step) };
     if (req.disableMedia && strict) {
       // Upstream's extension list through Network.setBlockedURLs; cleared when this CDP session detaches.
+      if (keepTracking) await step(cdp.send("Network.enable"));
       await step(cdp.send("Network.setBlockedURLs", { urls: upstreamBlockedUrls }));
     } else if (req.disableMedia) {
       // The page can close under a pending route (deadline, client gone, shutdown); ignore that.
@@ -941,9 +980,6 @@ export async function navigate(context: BrowserContext, req: Navigation, signal:
       const cookies = /^https?:/.test(current)
         ? (await step(cdp.send("Network.getCookies", { urls: [current] }))).cookies.map(c => seleniumCookie(c as CdpCookie))
         : [];
-      // The session's next fragment navigation keeps the final document's loader. Cache it even
-      // though the strict response reports the URL from before the wait.
-      if (persistent) await documents.current();
       succeeded = true;
       // Upstream's field order. Selenium cannot see the response: status is always 200, headers empty.
       return {
@@ -984,7 +1020,7 @@ export async function navigate(context: BrowserContext, req: Navigation, signal:
       ...(challengeSolved && { challengeSolved }),
     };
   } finally {
-    documents?.stop();
+    stopTracking?.();
     if (req.disableMedia && !strict && persistent && !signal.aborted) {
       await settle(page.unrouteAll({ behavior: "ignoreErrors" }));
     }
@@ -1001,7 +1037,6 @@ export async function navigate(context: BrowserContext, req: Navigation, signal:
  * that cannot be reset, or whose request was abandoned mid-flight, is closed and reopened next time.
  */
 async function quiesce(context: BrowserContext, page: Page, aborted: boolean) {
-  lastDocuments.delete(page);
   if (page.isClosed()) return void dropTab(context, page);
   if (aborted) return void (await dropTab(context, page));
   try {
