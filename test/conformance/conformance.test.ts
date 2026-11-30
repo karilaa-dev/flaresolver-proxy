@@ -687,17 +687,35 @@ const cases: Case[] = [
   {
     name: "connection refused, then the session recovers",
     run: async (service, ctx) => withSession(service, ctx, async session => {
-      const failed = await call(service, nav("request.get", { session, url: `${ctx.fixture.closedOrigin}/c/${ctx.token}/x` }));
+      const url = `${ctx.fixture.closedOrigin}/c/${ctx.token}/x`;
+      const failed = await call(service, nav("request.get", { session, url }));
       const after = await call(service, nav("request.get", { session, url: `${ctx.base}/html` }));
       return {
         core: { failed: envelope(failed).core, recovered: textOf(after.body?.solution?.response, "marker") },
-        info: { message: firstLine(failed.body?.message) },
+        info: {
+          message: firstLine(failed.body?.message),
+          refusedPage: failed.body?.solution?.url === url && failed.body.solution.response?.includes("ERR_CONNECTION_REFUSED") === true,
+        },
       };
     }),
     expectUpstream: obs => {
-      expect(obs.core.failed.http).toBe(500);
-      expect(obs.info.message).toContain("net::ERR_CONNECTION_REFUSED");
       expect(obs.core.recovered).toBe("static fixture");
+      if (obs.core.failed.http === 200) {
+        // The pinned image sometimes reports Chrome's error document as a successful solution.
+        expect(obs.core.failed.status).toBe("ok");
+        expect(obs.info.refusedPage).toBe(true);
+      } else {
+        errorEnvelope(obs.core.failed);
+        expect(obs.info.message).toContain("net::ERR_CONNECTION_REFUSED");
+      }
+    },
+    exception: {
+      modes: ["default", "strict"],
+      doc: "Differences: a refused connection always returns an error",
+      check: (upstream, adapter) => {
+        expect(adapter.core).toEqual({ ...upstream.core, failed: { ...upstream.core.failed, http: 500, status: "error" } });
+        expect(adapter.info.message).toContain("net::ERR_CONNECTION_REFUSED");
+      },
     },
   },
   {

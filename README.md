@@ -459,9 +459,9 @@ Both modes deliberately keep these differences; the paired conformance suite che
 one against the pinned upstream image:
 
 - **Navigation targets** are HTTP(S) only (no `data:`, `file:` or browser-internal URLs).
-- **Navigation errors.** A `204`/`205` response and Chrome-blocked ports (`ERR_UNSAFE_PORT`)
-  are errors; upstream returns whatever Chrome shows (the previous page, a new tab page or
-  Chrome's error page) as a success. A session stays usable after such an error.
+- **Navigation errors.** A `204`/`205` response, a Chrome-blocked port (`ERR_UNSAFE_PORT`), or a
+  refused connection is an error. Upstream can return the previous page, a new tab page or
+  Chrome's error page as a successful solution. A session stays usable after such an error.
 - **TLS certificates are verified** (upstream launches Chrome with
   `--ignore-certificate-errors`); see [Chrome and TLS](#chrome-tls-and-the-parity-boundary).
 - **`disableMedia` applies to its own request.** Upstream's block list stays on a session's
