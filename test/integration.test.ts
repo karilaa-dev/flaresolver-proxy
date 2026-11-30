@@ -62,6 +62,7 @@ describe.skipIf(!enabled)("integration", () => {
   /** Every fixture request: method, path+query, Cookie header and body. */
   const hits: Array<{ method: string; path: string; cookie: string | null; body: string }> = [];
   const hitsFor = (prefix: string) => hits.filter(h => h.path.startsWith(prefix));
+  const direct = { create: () => undefined };
   const plainProxy = proxyFixture("plain");
   const authProxy = proxyFixture("auth", "fixture-user:fixture-pass");
   let plainUrl: string;
@@ -132,11 +133,13 @@ describe.skipIf(!enabled)("integration", () => {
           case "/turnstile-widget":
             // An ordinary login form with an embedded Turnstile widget and Cloudflare's JSD beacon.
             return new Response(`<!DOCTYPE html><html><head><title>Just a moment...</title>
-              <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async></script></head><body>
+              <script src="/turnstile/v0/api.js" async></script></head><body>
               <form><div class="cf-turnstile" data-sitekey="x"></div><input name="cf-turnstile-response" type="hidden"></form>
               <script>var s = document.createElement('script'); s.src = '/cdn-cgi/challenge-platform/scripts/jsd/main.js';</script>
               Please verify you are human. Cloudflare challenge. Access denied.</body></html>`,
               { status: 403, headers: { "content-type": "text/html", ...cf } });
+          case "/turnstile/v0/api.js":
+            return new Response("", { headers: { "content-type": "application/javascript" } });
           case "/turnstile":
             // A Turnstile widget whose token appears after the configured number of Tab presses and Space.
             return html(`<form><input name="cf-turnstile-response" type="hidden" value=""></form>
@@ -296,6 +299,29 @@ describe.skipIf(!enabled)("integration", () => {
             return html('<script>window.open("/child")</script>');
           case "/hash":
             return html(`doc ${hits.filter(h => h.path === "/hash").length}`, { headers: { "x-hash-doc": String(hits.filter(h => h.path === "/hash").length) } });
+          case "/ua-override":
+            return html(`<script>Object.defineProperty(Navigator.prototype, "userAgent", { get: () => "spoofed/1.0" });</script>ua`);
+          case "/scoped/set":
+            return new Response("<!doctype html><title>t</title>set", { headers: [["content-type", "text/html"],
+              ["set-cookie", "scoped=old; Path=/scoped/"], ["set-cookie", "scoped=far; Path=/elsewhere/"], ["set-cookie", "keep=1; Path=/"]] });
+          case "/scoped/page":
+          case "/elsewhere/page":
+            return html(`<p id="cookie">${req.headers.get("cookie") ?? ""}</p>`);
+          case "/late-cookie":
+            return html(`<script>setTimeout(() => { document.cookie = "late=1; path=/"; }, 300)</script>late`);
+          case "/state":
+            return html(`<p id="token"></p><script>window.token = Math.random().toString(36).slice(2);
+              document.getElementById("token").textContent = window.token; document.cookie = "state=1; path=/";</script>`);
+          case "/delayed":
+            return html(`<p>before-wait</p><script>setTimeout(() => location.href = "/after", 250)</script>`);
+          case "/after":
+            return html("<p>after-wait</p>", { headers: { "set-cookie": "delayed=1; Path=/" } });
+          case "/hop": {
+            // A page that keeps replacing its document: each hop names itself in the URL, a header and the HTML.
+            const n = Number(url.searchParams.get("n") ?? 0);
+            const next = n < 40 ? `<script>setTimeout(() => location.replace("/hop?n=${n + 1}"), 25)</script>` : "";
+            return html(`<p id="hop">hop ${n}</p>${next}`, { headers: { "x-hop": String(n) } });
+          }
           case "/slow":
             navigationStarted?.();
             await Bun.sleep(8000);
@@ -342,18 +368,16 @@ describe.skipIf(!enabled)("integration", () => {
     expect(s.userAgent).toContain("Chrome/");
   });
 
-  test("adapter contexts send a regular Chrome UA without changing the browser's own UA", async () => {
+  test("one reported user agent: GET /, the request header and the solution agree; pages cannot change it", async () => {
     const { http, body } = await v1({ cmd: "request.get", url: `${base}/ua` });
     const root = (await (await handle(new Request("http://local/"))).json()) as any;
     expect(http).toBe(200);
     expect(body.solution.userAgent).toContain("Chrome/");
     expect(body.solution.userAgent).not.toContain("HeadlessChrome");
     expect(body.solution.response).toContain(`<p id="ua">${body.solution.userAgent}</p>`);
-    if (root.userAgent.includes("HeadlessChrome")) {
-      expect(root.userAgent).toBe(body.solution.userAgent.replace("Chrome/", "HeadlessChrome/"));
-    } else {
-      expect(body.solution.userAgent).toBe(root.userAgent);
-    }
+    expect(root.userAgent).toBe(body.solution.userAgent);
+    const overridden = await v1({ cmd: "request.get", url: `${base}/ua-override` });
+    expect(overridden.body.solution.userAgent).toBe(root.userAgent);
   });
 
   test("request.post submits urlencoded form", async () => {
@@ -498,7 +522,7 @@ describe.skipIf(!enabled)("integration", () => {
     const resume = Promise.withResolvers<void>();
     config.maxSessions = 1;
     try {
-      const first = await sessionContext("original", 0, signal);
+      const first = await sessionContext("original", 0, signal, direct);
       const close = first.close.bind(first);
       first.close = async () => {
         entered.resolve();
@@ -506,7 +530,7 @@ describe.skipIf(!enabled)("integration", () => {
         return close();
       };
       await Bun.sleep(2);
-      const replacement = sessionContext("original", 0.000001, signal);
+      const replacement = sessionContext("original", 0.000001, signal, direct);
       await entered.promise;
       const second = await v1({ cmd: "sessions.create", session: "other" });
       resume.resolve();
@@ -525,14 +549,14 @@ describe.skipIf(!enabled)("integration", () => {
     const { sessionContext } = await import("../src/browser");
     const id = "failed-rotation";
     const signal = AbortSignal.timeout(5000);
-    const original = await sessionContext(id, 0, signal);
+    const original = await sessionContext(id, 0, signal, direct);
     const browser = original.browser()!;
     const create = browser.newContext;
     try {
       await Bun.sleep(2);
       browser.newContext = async () => { throw new Error("context temporarily unavailable"); };
-      await expect(sessionContext(id, 0.000001, signal)).rejects.toThrow("temporarily unavailable");
-      expect(await sessionContext(id, 0, signal)).toBe(original);
+      await expect(sessionContext(id, 0.000001, signal, direct)).rejects.toThrow("temporarily unavailable");
+      expect(await sessionContext(id, 0, signal, direct)).toBe(original);
       expect(original.isClosed()).toBe(false);
     } finally {
       browser.newContext = create;
@@ -999,7 +1023,7 @@ describe.skipIf(!enabled)("integration", () => {
       // ChromeDriver rejects a cookie for another domain.
       const foreign = await v1({ cmd: "request.get", url: `${base}/page`, cookies: [{ name: "x", value: "1", domain: "other.invalid" }] });
       expect(foreign.http).toBe(500);
-      expect(foreign.body.message).toBe("Error: Error solving the challenge. invalid cookie domain 'other.invalid'");
+      expect(foreign.body.message).toBe("Error: Error solving the challenge. Message: invalid cookie domain: Cookie 'domain' mismatch");
     }));
 
     test("quotes remain part of a submitted form field name", () => strictly(async () => {
@@ -1098,6 +1122,249 @@ describe.skipIf(!enabled)("integration", () => {
         await v1({ cmd: "sessions.destroy", session });
       }
     }));
+  });
+
+  describe("0.10 behavior", () => {
+    const strictly = async <T>(run: () => Promise<T>) => {
+      const saved = config.strictCompat;
+      config.strictCompat = true;
+      try {
+        return await run();
+      } finally {
+        config.strictCompat = saved;
+      }
+    };
+    const cookieText = (body: any) => /<p id="cookie">([^<]*)<\/p>/.exec(body.solution?.response ?? "")?.[1] ?? null;
+    const png = (b64: string) => { const b = Buffer.from(b64, "base64"); return [b.readUInt32BE(16), b.readUInt32BE(20)]; };
+
+    test("a request cookie replaces the stale same-name cookie the URL sees, and nothing else", async () => {
+      const session = `scoped-${crypto.randomUUID()}`;
+      try {
+        await v1({ cmd: "request.get", session, url: `${base}/scoped/set` });
+        const replaced = await v1({ cmd: "request.get", session, url: `${base}/scoped/page`, cookies: [{ name: "scoped", value: "new" }] });
+        expect(cookieText(replaced.body)?.split("; ").sort()).toEqual(["keep=1", "scoped=new"]);
+        // The same name on a path this URL never saw is untouched.
+        const elsewhere = await v1({ cmd: "request.get", session, url: `${base}/elsewhere/page` });
+        expect(cookieText(elsewhere.body)?.split("; ").sort()).toEqual(["keep=1", "scoped=far", "scoped=new"]);
+      } finally {
+        await v1({ cmd: "sessions.destroy", session });
+      }
+    });
+
+    test("rollback restores rejected cookie updates and preserves unrelated changes", async () => {
+      const session = `rollback-${crypto.randomUUID()}`;
+      try {
+        await v1({ cmd: "request.get", session, url: `${base}/scoped/set` });
+        const { inSession, sessionContext } = await import("../src/browser");
+        const context = await inSession(session, () => sessionContext(session, 0, new AbortController().signal, { create: () => undefined }));
+        const addCookies = context.addCookies;
+        context.addCookies = async cookies => {
+          if (cookies.some(cookie => cookie.name === "bad")) {
+            // Model the page setting an unrelated cookie while the request cookie update is in flight.
+            await addCookies.call(context, [{ name: "page-cookie", value: "1", url: base }]);
+          }
+          return addCookies.call(context, cookies);
+        };
+        try {
+          const refused = await v1({
+            cmd: "request.get", session, url: `${base}/scoped/page`,
+            cookies: [{ name: "scoped", value: "new" }, { name: "bad", value: "x;y" }],
+          });
+          expect(refused.http).toBe(500);
+        } finally {
+          context.addCookies = addCookies;
+        }
+        const after = await v1({ cmd: "request.get", session, url: `${base}/scoped/page` });
+        expect(cookieText(after.body)?.split("; ").sort()).toEqual(["keep=1", "page-cookie=1", "scoped=old"]);
+      } finally {
+        await v1({ cmd: "sessions.destroy", session });
+      }
+    });
+
+    test("cookies are read after the wait, HTML and screenshot", async () => {
+      const { body } = await v1({ cmd: "request.get", url: `${base}/late-cookie`, waitInSeconds: 1, returnScreenshot: true });
+      expect(body.solution.cookies.map((c: any) => c.name)).toEqual(["late"]);
+      // Upstream skips the wait for returnOnlyCookies, so the late cookie is not there yet.
+      const quick = await v1({ cmd: "request.get", url: `${base}/late-cookie`, waitInSeconds: 1, returnOnlyCookies: true });
+      expect(quick.body.solution.cookies).toEqual([]);
+    });
+
+    test("a page that keeps navigating is captured as one coherent document", async () => {
+      for (let i = 0; i < 3; i++) {
+        const { http, body } = await v1({ cmd: "request.get", url: `${base}/hop?n=0`, waitInSeconds: 0.3 + i * 0.07, maxTimeout: 20000 });
+        expect(http).toBe(200);
+        const n = new URL(body.solution.url).searchParams.get("n");
+        expect(body.solution.headers["x-hop"]).toBe(n);
+        expect(body.solution.response).toContain(`<p id="hop">hop ${n}</p>`);
+      }
+    });
+
+    test("viewport: Playwright's 1280x720 by default, upstream's 1920x993 in strict mode", async () => {
+      const plain = await v1({ cmd: "request.get", url: `${base}/page`, returnScreenshot: true });
+      expect(png(plain.body.solution.screenshot)).toEqual([1280, 720]);
+      await strictly(async () => {
+        const strict = await v1({ cmd: "request.get", url: `${base}/page`, returnScreenshot: true });
+        expect(png(strict.body.solution.screenshot)).toEqual([1920, 993]);
+      });
+    });
+
+    test("strict: a fragment-only change keeps the document, its state and cookies", () => strictly(async () => {
+      const session = `fragment-${crypto.randomUUID()}`;
+      try {
+        hits.length = 0;
+        const first = await v1({ cmd: "request.get", session, url: `${base}/state` });
+        const token = /<p id="token">([^<]+)<\/p>/.exec(first.body.solution.response)?.[1];
+        const second = await v1({ cmd: "request.get", session, url: `${base}/state#part` });
+        expect(second.body.message).toBe("Challenge not detected!");
+        expect(second.body.solution.url).toBe(`${base}/state#part`);
+        expect(second.body.solution.response).toContain(`<p id="token">${token}</p>`);
+        expect(second.body.solution.cookies.map((c: any) => c.name)).toEqual(["state"]);
+        expect(hitsFor("/state")).toHaveLength(1);
+      } finally {
+        await v1({ cmd: "sessions.destroy", session });
+      }
+    }));
+
+    test("strict: waitInSeconds reports the URL before the wait with the HTML and cookies after it", () => strictly(async () => {
+      const { body } = await v1({ cmd: "request.get", url: `${base}/delayed`, waitInSeconds: 1 });
+      expect(body.solution.url).toBe(`${base}/delayed`);
+      expect(body.solution.response).toContain("after-wait");
+      expect(body.solution.cookies.map((c: any) => c.name)).toEqual(["delayed"]);
+      // Default mode reports the document the page ended on.
+      config.strictCompat = false;
+      const plain = await v1({ cmd: "request.get", url: `${base}/delayed`, waitInSeconds: 1 });
+      expect(plain.body.solution.url).toBe(`${base}/after`);
+    }));
+
+    test("strict: an invalid cookie array is refused before any navigation", () => strictly(async () => {
+      hits.length = 0;
+      const { http, body } = await v1({
+        cmd: "request.get", url: `${base}/page?atomic`, cookies: [{ name: "ok", value: "1" }, { name: "n", value: "v", expiry: 1.5 }],
+      });
+      expect(http).toBe(500);
+      expect(body.message).toBe("Error: Error solving the challenge. Message: invalid argument: invalid 'expiry'");
+      expect(hits.filter(h => h.path === "/page?atomic")).toEqual([]);
+    }));
+
+    test("strict: numeric session IDs and a negative TTL that replaces the session every time", () => strictly(async () => {
+      try {
+        await v1({ cmd: "request.get", session: 4242, url: `${base}/page` });
+        expect(cookieText((await v1({ cmd: "request.get", session: 4242, url: `${base}/page` })).body)).toBe("server=1");
+        expect((await v1({ cmd: "sessions.list" })).body.sessions).toContain(4242);
+        expect((await v1({ cmd: "sessions.list" })).body.sessions).not.toContain("4242");
+        const rotated = await v1({ cmd: "request.get", session: 4242, url: `${base}/page`, session_ttl_minutes: -1 });
+        expect(cookieText(rotated.body)).toBe("");
+      } finally {
+        await v1({ cmd: "sessions.destroy", session: 4242 });
+      }
+    }));
+
+    test("a malformed request proxy is ignored by an existing session and by strict implicit creation", async () => {
+      const bad = { url: "invalid-malformed-url" };
+      const session = `badproxy-${crypto.randomUUID()}`;
+      try {
+        await v1({ cmd: "sessions.create", session, proxy: { url: plainUrl } });
+        const reused = await v1({ cmd: "request.get", session, url: "http://via-proxy.test/existing", proxy: bad });
+        expect(reused.body.status).toBe("ok");
+        expect(reused.body.solution.response).toContain("plain GET http://via-proxy.test/existing");
+        expect((await v1({ cmd: "sessions.create", session, proxy: bad })).body.message).toBe("Session already exists.");
+        await strictly(async () => {
+          const implicit = `${session}-strict`;
+          const r = await v1({ cmd: "request.get", session: implicit, url: `${base}/page`, proxy: bad });
+          expect(r.body.message).toBe("Challenge not detected!");
+          await v1({ cmd: "sessions.destroy", session: implicit });
+        });
+        const oneOff = await v1({ cmd: "request.get", url: `${base}/page`, proxy: bad });
+        expect(oneOff.http).toBe(500);
+        expect(oneOff.body.message).toContain("'proxy.url' is not a valid URL");
+      } finally {
+        await v1({ cmd: "sessions.destroy", session });
+      }
+    });
+
+    const openssl = Bun.which("openssl");
+    test.skipIf(!openssl)("IGNORE_CERTIFICATE_ERRORS applies to adapter tabs only: other contexts and Chrome's own tabs still verify", async () => {
+      const dir = (await import("node:fs")).mkdtempSync(`${(await import("node:os")).tmpdir()}/fsp-tls-`);
+      const made = Bun.spawnSync([openssl!, "req", "-x509", "-newkey", "rsa:2048", "-keyout", `${dir}/key.pem`, "-out", `${dir}/cert.pem`,
+        "-sha256", "-days", "1", "-nodes", "-subj", "/CN=fixture", "-addext", `subjectAltName=IP:${fixtureHost}`]);
+      expect(made.exitCode).toBe(0);
+      const tls = Bun.serve({
+        hostname: fixtureHost, port: 0, tls: { key: Bun.file(`${dir}/key.pem`), cert: Bun.file(`${dir}/cert.pem`) },
+        fetch: () => new Response("<!doctype html><title>tls</title><p id='tls'>tls fixture</p>", { headers: { "content-type": "text/html" } }),
+      });
+      const url = `https://${fixtureHost}:${tls.port}/`;
+      const session = `tls-${crypto.randomUUID()}`;
+      const saved = config.ignoreCertificateErrors;
+      try {
+        const verified = await v1({ cmd: "request.get", url });
+        expect(verified.http).toBe(500);
+        expect(verified.body.message).toContain("ERR_CERT");
+        config.ignoreCertificateErrors = true;
+        expect((await v1({ cmd: "request.get", url })).body.solution.response).toContain("tls fixture");
+        expect((await v1({ cmd: "request.get", session, url })).body.solution.response).toContain("tls fixture");
+        config.ignoreCertificateErrors = false;
+        // A context created without the option still verifies, while an ignoring tab is open on the same host.
+        expect((await v1({ cmd: "request.get", url })).body.message).toContain("ERR_CERT");
+        // So does a tab in Chrome's default context (Karakeep's in production).
+        const { browser } = await import("../src/browser");
+        const page = await (await browser()).contexts()[0].newPage();
+        try {
+          await expect(page.goto(url, { timeout: 10000 })).rejects.toThrow(/ERR_CERT/);
+        } finally {
+          await page.close();
+        }
+        // The session made with the option keeps it.
+        expect((await v1({ cmd: "request.get", session, url })).body.solution.response).toContain("tls fixture");
+      } finally {
+        config.ignoreCertificateErrors = saved;
+        await v1({ cmd: "sessions.destroy", session });
+        tls.stop(true);
+        (await import("node:fs")).rmSync(dir, { recursive: true, force: true });
+      }
+    }, 40000);
+
+    test("the service starts against this Chrome with TEST_URL, logs redacted errors and scoped LOG_HTML, and cleans up", async () => {
+      const before = (await pageTargets()).map(t => t.id).sort();
+      const proc = Bun.spawn([process.execPath, "run", "src/server.ts"], {
+        cwd: `${import.meta.dir}/..`,
+        env: {
+          PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", HOST: "127.0.0.1", PORT: "0",
+          CHROME_ENDPOINT: config.chromeEndpoint, TEST_URL: `${base}/page?token=secret`, LOG_LEVEL: "debug", LOG_HTML: "true",
+        },
+        stdout: "pipe", stderr: "pipe",
+      });
+      const reader = proc.stdout.getReader();
+      let out = "";
+      const deadline = Date.now() + 20000;
+      while (!/Listening on (http:\/\/\S+)/.test(out) && Date.now() < deadline) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        out += new TextDecoder().decode(value);
+      }
+      const api = /Listening on (http:\/\/\S+)/.exec(out)?.[1];
+      expect(api).toBeDefined();
+      expect(out).toMatch(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d INFO     Test successful! HTTP 200 from \S+\/page\?\*\*\* in/m);
+      expect((await fetch(`${api}/ready`)).status).toBe(200);
+      const post = (body: unknown) => fetch(`${api}/v1`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      expect((await post({ cmd: "request.get", url: `${base}/page?token=secret` })).status).toBe(200);
+      expect((await post({ cmd: "request.get", url: "http://127.0.0.1:9/x?token=secret", maxTimeout: 5000 })).status).toBe(500);
+      await Bun.sleep(200);
+      proc.kill("SIGTERM");
+      const rest = async () => {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) return;
+          out += new TextDecoder().decode(value);
+        }
+      };
+      await rest();
+      expect(await proc.exited).toBe(0);
+      expect(out).toMatch(/DEBUG    Response HTML for \S+\/page\?\*\*\*:\n<!DOCTYPE html>/);
+      expect(out).toMatch(/ERROR    Error: .* at http:\/\/127\.0\.0\.1:9\/x\?\*\*\*/);
+      expect(out).not.toContain("secret");
+      expect(out).toContain("Shutting down");
+      expect((await pageTargets()).map(t => t.id).sort()).toEqual(before);
+    }, 40000);
   });
 
   test("dropped CDP connection forgets sessions and reconnects", async () => {

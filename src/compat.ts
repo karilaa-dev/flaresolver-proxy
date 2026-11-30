@@ -9,15 +9,30 @@ import { config } from "./config";
 /** FLARESOLVERR_STRICT_COMPAT: mirror upstream's response shape and request semantics. Off by default. */
 export const strictCompat = () => config.strictCompat === true;
 
-/** Locale, time zone and a non-headless UA for adapter-owned contexts, never Karakeep's default context. */
+/**
+ * The User-Agent adapter-owned contexts send, and the one GET / and every solution report: Chrome's own
+ * UA with only the `HeadlessChrome/` token normalized (upstream likewise strips "Headless"). Headful and
+ * custom UAs are kept as they are.
+ */
+export const reportedUserAgent = (browserUserAgent: string) => browserUserAgent.replace("HeadlessChrome/", "Chrome/");
+
+/** The content viewport FlareSolverr v3.5.2's Chrome (1920x1080 window under Xvfb) gives pages. */
+export const upstreamViewport = { width: 1920, height: 993 };
+
+/**
+ * Options for adapter-owned contexts only, never Karakeep's default context: Playwright applies each one
+ * per context or per tab (user agent, locale, time zone, viewport, certificate errors).
+ */
 export const contextEmulation = (browserUserAgent?: string) => {
   // Cloudflare refuses some challenges solely for the HeadlessChrome token. Keep every other part
   // of Chrome's own UA, and leave headful/custom UAs untouched (no emulation override at all).
-  const userAgent = browserUserAgent?.replace("HeadlessChrome/", "Chrome/");
+  const userAgent = browserUserAgent && reportedUserAgent(browserUserAgent);
   return {
     ...(userAgent && userAgent !== browserUserAgent && { userAgent }),
     ...(config.locale && { locale: config.locale }),
     ...(config.timezoneId && { timezoneId: config.timezoneId }),
+    ...(strictCompat() && { viewport: upstreamViewport }),
+    ...(config.ignoreCertificateErrors && { ignoreHTTPSErrors: true }),
   };
 };
 
@@ -25,12 +40,15 @@ export const contextEmulation = (browserUserAgent?: string) => {
 
 const hex = /^[0-9a-fA-F]{2}$/;
 
-/** Python's urllib.parse.unquote: %XX bytes decoded as UTF-8 with replacement; '+' and bad escapes kept. */
+/**
+ * Python's urllib.parse.unquote: %XX bytes decoded as UTF-8 with replacement; '+' and bad escapes kept.
+ * Python's 'utf-8' codec keeps a byte-order mark, so the decoder must not strip one (ignoreBOM).
+ */
 export function pythonUnquote(s: string) {
   let out = "";
   let bytes: number[] = [];
   const flush = () => {
-    if (bytes.length) out += new TextDecoder("utf-8").decode(new Uint8Array(bytes));
+    if (bytes.length) out += new TextDecoder("utf-8", { ignoreBOM: true }).decode(new Uint8Array(bytes));
     bytes = [];
   };
   for (let i = 0; i < s.length; i++) {

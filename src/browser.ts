@@ -4,10 +4,11 @@ import {
 import { config, MAX_DEADLINE_MS, type ProxySettings } from "./config";
 import {
   AccessDenied, chromedriverPageSource, classifyBlock, collectSignals, contextEmulation, isCloudflareChallenge,
-  seleniumCookie, upstreamBlockedUrls, upstreamFormPage, VerificationRequired,
+  reportedUserAgent, seleniumCookie, upstreamBlockedUrls, upstreamFormPage, VerificationRequired,
   type Block, type CdpCookie, type SeleniumCookieInput,
 } from "./compat";
 import { log } from "./log";
+import { redactUrl } from "./redact";
 
 export { AccessDenied, isCloudflareChallenge, VerificationRequired } from "./compat";
 
@@ -17,11 +18,43 @@ export { AccessDenied, isCloudflareChallenge, VerificationRequired } from "./com
  * uses the default context for service requests.
  */
 
+/**
+ * Bounds for CDP work that has no request deadline of its own. A stalled Chrome must never hold a
+ * navigation slot or a session's queue: teardown (closing a context, tab or CDP session) is waited for
+ * at most `teardownMs`, then left to finish in the background.
+ */
+export const limits = { connectMs: 10000, teardownMs: 5000 };
+
+/** Test seam: how the CDP connection is opened. */
+export const transport = {
+  connect: (): Promise<Browser> =>
+    chromium.connectOverCDP(config.chromeEndpoint, { noDefaults: true, timeout: limits.connectMs }),
+};
+
+/** Wait for `work` to settle, but at most `ms`; it keeps running afterwards and its outcome is ignored. */
+export async function settle(work: Promise<unknown> | undefined, ms = limits.teardownMs) {
+  if (!work) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([work.catch(() => {}), new Promise<void>(resolve => { timer = setTimeout(resolve, ms); })]);
+  clearTimeout(timer);
+}
+
+/** Settle with `work`, or reject as soon as `signal` aborts. A late rejection of `work` is swallowed. */
+export function abortable<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
+  work.catch(() => {});
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+  });
+}
+
 let connection: Promise<Browser> | undefined;
 
 export function browser() {
   if (!connection) {
-    const attempt = chromium.connectOverCDP(config.chromeEndpoint, { noDefaults: true, timeout: 10000 });
+    const attempt = transport.connect();
     connection = attempt;
     const reset = () => {
       if (connection === attempt) connection = undefined;
@@ -35,34 +68,46 @@ export function browser() {
   return connection;
 }
 
+type Version = { userAgent: string; product?: string };
+
 /** Probe one live CDP connection, including when the browser has previously answered. */
-async function readBrowserInfo(b: Browser, signal?: AbortSignal) {
-  signal?.throwIfAborted();
-  const session = await b.newBrowserCDPSession();
+async function readBrowserInfo(b: Browser, signal: AbortSignal): Promise<Version> {
+  signal.throwIfAborted();
+  const opening = b.newBrowserCDPSession();
+  // A CDP session Chrome opens after the caller gave up is detached at once.
+  opening.then(s => { if (signal.aborted) void settle(s.detach()); }, () => {});
+  const session = await abortable(signal, opening);
   const detach = () => session.detach().catch(() => {});
-  signal?.addEventListener("abort", detach, { once: true });
+  signal.addEventListener("abort", detach, { once: true });
   try {
-    signal?.throwIfAborted();
-    return await session.send("Browser.getVersion");
+    return await abortable(signal, session.send("Browser.getVersion"));
   } finally {
-    signal?.removeEventListener("abort", detach);
-    await detach();
+    signal.removeEventListener("abort", detach);
+    await settle(detach());
   }
 }
 
-export async function browserInfo(signal?: AbortSignal) {
-  return readBrowserInfo(await browser(), signal);
+/** A fresh CDP round trip (for /ready): Chrome must answer now. */
+export async function browserInfo(signal: AbortSignal) {
+  return readBrowserInfo(await abortable(signal, browser()), signal);
 }
 
-/** Settle with `work`, or reject as soon as `signal` aborts. A late rejection of `work` is swallowed. */
-export function abortable<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
-  work.catch(() => {});
-  if (signal.aborted) return Promise.reject(signal.reason);
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(signal.reason);
-    signal.addEventListener("abort", onAbort, { once: true });
-    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
-  });
+/** Chrome's version for one connection, read once: the user agent stays stable for the connection. */
+const versions = new WeakMap<Browser, Promise<Version>>();
+function version(b: Browser, signal: AbortSignal) {
+  let known = versions.get(b);
+  if (!known) {
+    const deadline = AbortSignal.timeout(limits.connectMs);
+    known = readBrowserInfo(b, deadline);
+    versions.set(b, known);
+    known.catch(() => { if (versions.get(b) === known) versions.delete(b); });
+  }
+  return abortable(signal, known);
+}
+
+/** The user agent adapter contexts send and responses report (see reportedUserAgent). */
+export async function userAgent(signal: AbortSignal) {
+  return reportedUserAgent((await version(await abortable(signal, browser()), signal)).userAgent);
 }
 
 /* ---------- concurrency ---------- */
@@ -102,16 +147,20 @@ export function acquireSlot(signal: AbortSignal): Promise<() => void> {
 
 /* ---------- sessions ---------- */
 
+/** A session ID as the client sent it: a string or a JSON number ("1" and 1 are different sessions). */
+export type SessionId = string | number;
+
 interface SessionEntry { context: BrowserContext; browser: Browser; created: number; proxy?: ProxySettings }
-const sessions = new Map<string, SessionEntry>();
-const queues = new Map<string, Promise<void>>();
+const sessions = new Map<SessionId, SessionEntry>();
+const queues = new Map<SessionId, Promise<void>>();
 
 export const sessionIds = () => Array.from(sessions.keys());
-export const sessionProxy = (id: string) => sessions.get(id)?.proxy;
+export const sessionExists = (id: SessionId) => sessions.has(id);
+export const sessionProxy = (id: SessionId) => sessions.get(id)?.proxy;
 let pendingCreations = 0;
 
 /** Order navigation and TTL rotation for the same cookie jar. */
-export function inSession<T>(id: string, run: () => Promise<T>) {
+export function inSession<T>(id: SessionId, run: () => Promise<T>) {
   const result = (queues.get(id) ?? Promise.resolve()).then(run);
   const tail = result.then(() => {}, () => {});
   queues.set(id, tail);
@@ -121,11 +170,14 @@ export function inSession<T>(id: string, run: () => Promise<T>) {
   return result;
 }
 
-export async function destroy(id: string) {
+/** Close a context this service created, waiting at most `limits.teardownMs`. */
+export const closeContext = (context: BrowserContext) => settle(context.close());
+
+export async function destroy(id: SessionId) {
   const entry = sessions.get(id);
   if (!entry) return false;
   sessions.delete(id);
-  await entry.context.close().catch(() => {});
+  await closeContext(entry.context);
   return true;
 }
 
@@ -133,37 +185,39 @@ export async function destroy(id: string) {
 const owners = new WeakMap<BrowserContext, Promise<Page>>();
 /** Persistent tabs of named sessions, so sessionStorage and history survive between requests. */
 const tabs = new WeakMap<BrowserContext, Page>();
+/** The user agent each adapter context was created with. */
+const agents = new WeakMap<BrowserContext, string>();
 
 /** Loopback goes direct, as with Chrome's own --proxy-server (Playwright would otherwise proxy it). */
 const loopbackBypass = "localhost,127.0.0.1,[::1]";
 
 async function newContext(signal: AbortSignal, proxy?: ProxySettings) {
-  const b = await browser();
-  const { userAgent } = await readBrowserInfo(b, signal);
+  const b = await abortable(signal, browser());
+  const browserAgent = (await version(b, signal)).userAgent;
   signal.throwIfAborted();
-  const context = await b.newContext({
+  const creating = b.newContext({
     acceptDownloads: false,
-    ...contextEmulation(userAgent),
+    ...contextEmulation(browserAgent),
     ...(proxy && { proxy: { ...proxy, bypass: loopbackBypass } }),
   });
-  if (signal.aborted) {
-    await context.close().catch(() => {});
-    signal.throwIfAborted();
-  }
+  // A context Chrome creates after the request gave up is closed at once, never used or published.
+  creating.then(context => { if (signal.aborted) void closeContext(context); }, () => {});
+  const context = await abortable(signal, creating);
+  agents.set(context, reportedUserAgent(browserAgent));
   // Popups and window.open targets are closed at once; only the owner page may live.
   context.on("page", async page => {
     const owner = await owners.get(context)?.catch(() => undefined);
-    if (owner !== page) await page.close().catch(() => {});
+    if (owner !== page) await settle(page.close());
   });
   return { b, context };
 }
 
 // All callers hold the per-ID queue. Publish the new context only after Chrome accepts it.
-async function installSession(id: string, signal: AbortSignal, proxy?: ProxySettings) {
+async function installSession(id: SessionId, signal: AbortSignal, proxy?: ProxySettings) {
   const { b, context } = await newContext(signal, proxy);
   if (!b.isConnected() || context.isClosed()) throw new Error("Chrome disconnected during session creation.");
   if (signal.aborted) {
-    await context.close().catch(() => {});
+    void closeContext(context);
     signal.throwIfAborted();
   }
   sessions.set(id, { context, browser: b, created: Date.now(), proxy });
@@ -173,34 +227,44 @@ async function installSession(id: string, signal: AbortSignal, proxy?: ProxySett
   return context;
 }
 
-/** Create a named session; returns false if it already exists. */
-export async function createSession(id: string, signal: AbortSignal, proxy?: ProxySettings) {
+/**
+ * Create a named session; returns false if it already exists. `proxy` is evaluated only when a session
+ * is created, so a duplicate create never validates (or uses) the request's proxy.
+ */
+export async function createSession(id: SessionId, signal: AbortSignal, proxy: () => ProxySettings | undefined) {
   signal.throwIfAborted();
   if (sessions.has(id)) return false;
+  const settings = proxy();
   if (sessions.size + pendingCreations >= config.maxSessions) {
     throw new Error(`Session limit (${config.maxSessions}) reached.`);
   }
   pendingCreations++;
   try {
-    await installSession(id, signal, proxy);
+    await installSession(id, signal, settings);
     return true;
   } finally {
     pendingCreations--;
   }
 }
 
+/** How a request routes a session it creates or replaces. */
+export interface SessionRoute {
+  /** Proxy for a session this request creates. Not evaluated for an existing session. */
+  create: () => ProxySettings | undefined;
+  /** Strict mode: a TTL replacement goes direct, as upstream recreates the driver without a proxy. */
+  rotateDirect?: boolean;
+}
+
 /**
- * Call under inSession so only one request at a time uses or replaces this cookie jar.
- * `proxy` applies when the session is created here. A TTL replacement keeps the session's own proxy,
- * unless `rotationProxy` is given (strict mode passes "direct", as upstream recreates without a proxy).
+ * Call under inSession so only one request at a time uses or replaces this cookie jar. A TTL
+ * replacement keeps the session's own proxy unless `route.rotateDirect`. A negative TTL replaces the
+ * session on every request (strict mode, as upstream).
  */
-export async function sessionContext(
-  id: string, ttlMinutes: number, signal: AbortSignal, proxy?: ProxySettings, rotationProxy?: "direct",
-) {
+export async function sessionContext(id: SessionId, ttlMinutes: number, signal: AbortSignal, route: SessionRoute) {
   signal.throwIfAborted();
   const entry = sessions.get(id);
   if (!entry) {
-    await createSession(id, signal, proxy);
+    await createSession(id, signal, route.create);
     const created = sessions.get(id);
     if (!created) throw new Error("Chrome disconnected during session creation.");
     return created.context;
@@ -208,12 +272,12 @@ export async function sessionContext(
   if (!ttlMinutes || Date.now() - entry.created < ttlMinutes * 60000) return entry.context;
   log.debug(`Session ${JSON.stringify(id)} is older than its TTL; recreating it.`);
   // The old entry keeps its slot, cookies and proxy until replacement succeeds.
-  const replacement = await installSession(id, signal, rotationProxy === "direct" ? undefined : entry.proxy);
-  await entry.context.close().catch(() => {});
+  const replacement = await installSession(id, signal, route.rotateDirect ? undefined : entry.proxy);
+  await closeContext(entry.context);
   return replacement;
 }
 
-/** A throwaway context for one request; closed by the caller. */
+/** A throwaway context for one request; closed by the caller with closeContext. */
 export async function temporaryContext(signal: AbortSignal, proxy?: ProxySettings) {
   return (await newContext(signal, proxy)).context;
 }
@@ -222,7 +286,7 @@ async function openTab(context: BrowserContext, signal: AbortSignal) {
   const opening = context.newPage();
   owners.set(context, opening);
   // If the request ends first, the tab is still closed once Chrome creates it.
-  opening.then(p => { if (signal.aborted && tabs.get(context) !== p) void p.close().catch(() => {}); }, () => {});
+  opening.then(p => { if (signal.aborted && tabs.get(context) !== p) void settle(p.close()); }, () => {});
   const page = await abortable(signal, opening);
   page.setDefaultTimeout(0); // The caller's deadline covers the entire request.
   page.setDefaultNavigationTimeout(0);
@@ -240,7 +304,7 @@ async function sessionTab(context: BrowserContext, signal: AbortSignal) {
 
 function dropTab(context: BrowserContext, page: Page) {
   if (tabs.get(context) === page) tabs.delete(context);
-  return page.close().catch(() => {});
+  return settle(page.close());
 }
 
 /* ---------- navigation ---------- */
@@ -274,6 +338,10 @@ const withoutHash = (url: string) => url.split("#")[0];
 const isDocumentCandidate = (status: number) => !redirects.has(status) && status !== 204 && status !== 205;
 
 type Step = <T>(work: Promise<T>) => Promise<T>;
+type Documents = Awaited<ReturnType<typeof trackDocuments>>;
+
+/** The document a session tab showed when its last request ended, by loader. */
+const lastDocuments = new WeakMap<Page, { loaderId: string; response: Response }>();
 
 /** Match the final main-frame loader to the HTTP response that supplied its document.
  * A history or fragment update keeps the loader. A networkless document gets a different one. */
@@ -291,6 +359,13 @@ async function trackDocuments(page: Page, cdp: CDPSession, step: Step) {
     }
     return item;
   };
+  // A same-document (fragment) navigation keeps the previous request's document and response.
+  const previous = lastDocuments.get(page);
+  if (previous) {
+    const item = entry(previous.response.url());
+    item.loaders.push(previous.loaderId);
+    item.responses.push(previous.response);
+  }
   const onResponse = (response: Response) => {
     const request = response.request();
     if (request.isNavigationRequest() && request.frame() === page.mainFrame() && /^https?:/.test(response.url()) && isDocumentCandidate(response.status())) {
@@ -310,16 +385,23 @@ async function trackDocuments(page: Page, cdp: CDPSession, step: Step) {
       const { frameTree: current } = await step(cdp.send("Page.getFrameTree"));
       for (const { loaders, responses } of documents.values()) {
         const index = loaders.indexOf(current.frame.loaderId);
-        if (index !== -1) return responses[index];
+        if (index !== -1 && responses[index]) {
+          lastDocuments.set(page, { loaderId: current.frame.loaderId, response: responses[index] });
+          return responses[index];
+        }
       }
     },
     stop() { page.off("response", onResponse); },
   };
 }
 
-/** A GET that always loads a new document, also when only the fragment differs from the tab's URL. */
-async function load(page: Page, url: string, step: Step) {
-  if (url.includes("#") && withoutHash(page.url()) === withoutHash(url)) await step(page.goto("about:blank"));
+/**
+ * A GET. Default mode always loads a new document, also when only the fragment differs from the tab's
+ * URL. Strict mode navigates as ChromeDriver's get() does, so a fragment-only change stays in the same
+ * document (its scripts, DOM state and cookies), as upstream.
+ */
+async function load(page: Page, url: string, strict: boolean, step: Step) {
+  if (!strict && url.includes("#") && withoutHash(page.url()) === withoutHash(url)) await step(page.goto("about:blank"));
   return step(page.goto(url, { waitUntil: "load" }));
 }
 
@@ -353,26 +435,98 @@ async function submit(page: Page, url: string, postData: string, strict: boolean
   return response;
 }
 
-/** Selenium's delete_cookie(name) then add_cookie(cookie), against the page's current URL. */
-async function addSeleniumCookies(cdp: CDPSession, url: string, cookies: SeleniumCookieInput[], step: Step) {
+/* ---------- request cookies ---------- */
+
+type JarCookie = Awaited<ReturnType<BrowserContext["cookies"]>>[number];
+type CookieAddress = Pick<JarCookie, "name" | "domain" | "path">;
+const jarKey = (c: CookieAddress) => JSON.stringify([c.name, c.domain, c.path]);
+const cookieScopeKey = (c: CookieAddress) => JSON.stringify([c.name, c.domain.replace(/^\./, "").toLowerCase(), c.path]);
+
+/** Put the context's cookie jar back as it was (best effort), after Chrome refused part of a change. */
+async function restoreJar(context: BrowserContext, cdp: CDPSession, before: JarCookie[], inScope: (cookie: JarCookie) => boolean) {
+  const after = (await context.cookies()).filter(inScope);
+  const was = new Map(before.map(c => [jarKey(c), JSON.stringify(c)]));
+  const now = new Map(after.map(c => [jarKey(c), JSON.stringify(c)]));
+  for (const c of after) {
+    if (was.get(jarKey(c)) !== now.get(jarKey(c))) {
+      await cdp.send("Network.deleteCookies", { name: c.name, domain: c.domain, path: c.path });
+    }
+  }
+  const missing = before.filter(c => now.get(jarKey(c)) !== JSON.stringify(c));
+  if (missing.length) await context.addCookies(missing);
+}
+
+/** Apply request cookies as one change: if Chrome refuses any of them, none of the request's edits stay. */
+async function atomically(
+  context: BrowserContext, cdp: CDPSession, step: Step, addresses: CookieAddress[], change: () => Promise<void>,
+) {
+  // Pages can change their own cookies while we work. Roll back only cookies this request can modify.
+  const scope = new Set(addresses.map(cookieScopeKey));
+  const inScope = (cookie: JarCookie) => !cookie.partitionKey && scope.has(cookieScopeKey(cookie));
+  const before = (await step(context.cookies())).filter(inScope);
+  try {
+    await change();
+  } catch (error) {
+    await settle(restoreJar(context, cdp, before, inScope));
+    throw error;
+  }
+}
+
+/** Same-name cookies the page would send to `url` (any path or domain that matches it). */
+async function visibleNamed(cdp: CDPSession, url: string, names: Set<string>, step: Step) {
+  const { cookies } = await step(cdp.send("Network.getCookies", { urls: [url] }));
+  return cookies.filter(c => names.has(c.name));
+}
+
+/**
+ * Default mode: a request cookie replaces the same-name cookies visible at the request URL (for example
+ * a stale one on a narrower path), as upstream's delete_cookie(name) does. Same-name cookies the URL
+ * cannot see (another path or domain) and all other cookies are left alone.
+ */
+async function installCookies(context: BrowserContext, cdp: CDPSession, url: string, cookies: Cookies, step: Step) {
+  const stale = await visibleNamed(cdp, url, new Set(cookies.map(c => c.name)), step);
+  const targets = cookies.map(c => {
+    const origin = new URL(c.url ?? url);
+    return { name: c.name, domain: c.domain ?? origin.hostname, path: c.path ?? origin.pathname.slice(0, origin.pathname.lastIndexOf("/") + 1) };
+  });
+  await atomically(context, cdp, step, [...stale, ...targets], async () => {
+    for (const old of stale) await step(cdp.send("Network.deleteCookies", { name: old.name, domain: old.domain, path: old.path }));
+    await step(context.addCookies(cookies));
+  });
+}
+
+/**
+ * Strict mode: Selenium's delete_cookie(name) then add_cookie(cookie), one by one, against the page the
+ * first navigation landed on. ChromeDriver refuses a domain that page does not belong to (CDP alone would
+ * accept it); every cookie is checked before any is set, so a refused array changes nothing.
+ */
+async function addSeleniumCookies(
+  context: BrowserContext, cdp: CDPSession, url: string, cookies: SeleniumCookieInput[], step: Step,
+) {
   const host = new URL(url).hostname;
   for (const c of cookies) {
-    // ChromeDriver refuses a domain the current document does not belong to (CDP alone would accept it).
     const domain = c.domain?.replace(/^\./, "").toLowerCase();
-    if (domain && host !== domain && !host.endsWith(`.${domain}`)) throw new Error(`invalid cookie domain '${c.domain}'`);
-    const visible = (await step(cdp.send("Network.getCookies", { urls: [url] }))).cookies;
-    for (const old of visible.filter(v => v.name === c.name)) {
-      await step(cdp.send("Network.deleteCookies", { name: c.name, url, domain: old.domain, path: old.path }));
+    if (domain && host !== domain && !host.endsWith(`.${domain}`)) {
+      throw new Error("Message: invalid cookie domain: Cookie 'domain' mismatch");
     }
-    const result = await step(cdp.send("Network.setCookie", {
-      name: c.name, value: c.value, url, path: c.path ?? "/",
-      ...(c.domain && { domain: c.domain }),
-      secure: c.secure ?? false, httpOnly: c.httpOnly ?? false,
-      ...(c.sameSite && { sameSite: c.sameSite }),
-      ...(c.expiry !== undefined && { expires: c.expiry }),
-    }).catch(() => ({ success: false })));
-    if (result.success === false) throw new Error(`unable to set cookie '${c.name}'`);
   }
+  const stale = await visibleNamed(cdp, url, new Set(cookies.map(c => c.name)), step);
+  const targets = cookies.map(c => ({ name: c.name, domain: c.domain || host, path: c.path ?? "/" }));
+  await atomically(context, cdp, step, [...stale, ...targets], async () => {
+    for (const c of cookies) {
+      for (const old of await visibleNamed(cdp, url, new Set([c.name]), step)) {
+        await step(cdp.send("Network.deleteCookies", { name: c.name, url, domain: old.domain, path: old.path }));
+      }
+      const result = await step(cdp.send("Network.setCookie", {
+        name: c.name, value: c.value, url, path: c.path ?? "/",
+        ...(c.domain && { domain: c.domain }),
+        secure: c.secure ?? false, httpOnly: c.httpOnly ?? false,
+        ...(c.sameSite && { sameSite: c.sameSite }),
+        ...(c.expiry !== undefined && { expires: c.expiry }),
+      }).catch(() => ({ success: false })));
+      if (result.success === false) throw new Error("Message: unable to set cookie");
+    }
+  });
 }
 
 /* ---------- Turnstile CAPTCHA solving (upstream tabs_till_verify) ---------- */
@@ -382,7 +536,8 @@ const verifyButtonSelector = "input[type='button'][value='Verify you are human']
 
 /** A transient error while the page replaces its document, e.g. a challenge reloading itself. */
 const isNavigationRace = (error: unknown) =>
-  error instanceof Error && /Execution context was destroyed|Cannot find context|Frame was detached|frame got detached/i.test(error.message);
+  error instanceof Error
+  && /Execution context was destroyed|Cannot find context|Frame was detached|frame got detached|page is navigating and changing the content/i.test(error.message);
 
 /** Current values of every response input, read atomically. Pages may embed more than one widget. */
 async function turnstileValues(page: Page, step: Step) {
@@ -537,7 +692,7 @@ async function inspect(
 }
 
 /** A challenge page's document can briefly vanish while it reloads itself; read across that gap. */
-async function readBlock(page: Page, documents: Awaited<ReturnType<typeof trackDocuments>>, step: Step) {
+async function readBlock(page: Page, documents: Documents, step: Step) {
   // Bound only the missing-response gap. A committed HTTP document may use the request deadline.
   let missingSince: number | undefined;
   for (;;) {
@@ -569,9 +724,7 @@ async function readBlock(page: Page, documents: Awaited<ReturnType<typeof trackD
 }
 
 /** A challenge already on the page before the widget interaction; its response carries the markers. */
-async function challengeBeforeSolve(
-  page: Page, documents: Awaited<ReturnType<typeof trackDocuments>>, step: Step,
-) {
+async function challengeBeforeSolve(page: Page, documents: Documents, step: Step) {
   const state = await readBlock(page, documents, step);
   if (state?.block?.kind === "denial") throw new AccessDenied(state.block);
   return state?.block ? state.response : undefined;
@@ -584,8 +737,7 @@ async function challengeBeforeSolve(
  * widget interaction is passed in so clearing it in place counts.
  */
 async function waitForChallenge(
-  page: Page, documents: Awaited<ReturnType<typeof trackDocuments>>, step: Step, signal: AbortSignal,
-  initialChallenge?: Response,
+  page: Page, documents: Documents, step: Step, signal: AbortSignal, initialChallenge?: Response,
 ) {
   let challengedOn = initialChallenge;
   let announced = initialChallenge !== undefined;
@@ -640,9 +792,7 @@ async function waitForChallenge(
  * Upstream waits for the challenge document to be replaced after the markers clear, so a
  * redirect that lands just after the challenge is not captured as the response.
  */
-async function waitForReplacement(
-  page: Page, documents: Awaited<ReturnType<typeof trackDocuments>>, step: Step, initial: Response | undefined,
-) {
+async function waitForReplacement(page: Page, documents: Documents, step: Step, initial: Response | undefined) {
   if (!initial) return false;
   const deadline = Date.now() + config.browserWaitTimeoutMs;
   for (;;) {
@@ -655,6 +805,57 @@ async function waitForReplacement(
   }
 }
 
+/* ---------- capture ---------- */
+
+/** Read from the page once it has loaded; a navigation that replaces the document mid-read is retried. */
+async function settledRead<T>(page: Page, step: Step, signal: AbortSignal, read: () => Promise<T>) {
+  for (;;) {
+    await step(page.waitForLoadState("load"));
+    try {
+      return await step(read());
+    } catch (error) {
+      if (signal.aborted || !isNavigationRace(error)) throw error;
+    }
+  }
+}
+
+/**
+ * Default mode: the URL, response, headers and HTML of one committed HTTP document. If the page
+ * navigates while it is read, the document it moved to is read instead, within the request deadline.
+ */
+async function captureDocument(
+  page: Page, documents: Documents, step: Step, signal: AbortSignal, html: boolean,
+  mitigatedHeaderFor: (response: Response) => boolean,
+) {
+  for (;;) {
+    // Check for an HTTP document first: a stalled blob:/data: page would otherwise hold this wait.
+    if (!(await readBlock(page, documents, step))) throw new Error("Chrome returned no document response.");
+    await step(page.waitForLoadState("load"));
+    const url = page.url();
+    const response = await documents.current();
+    if (!response) throw new Error("Chrome returned no document response.");
+    const headers = await step(response.allHeaders());
+    let content: string | undefined;
+    try {
+      // A cf-mitigated header on the response whose own markers we watched clear is solved.
+      await inspect(page, response, headers, step, mitigatedHeaderFor(response));
+      content = html ? await step(page.content()) : undefined;
+    } catch (error) {
+      if (signal.aborted || !isNavigationRace(error)) throw error;
+      continue;
+    }
+    if (page.url() !== url || (await documents.current()) !== response) continue;
+    return { url, response, headers, content };
+  }
+}
+
+const logHtml = (url: string, html: string | undefined) => {
+  // LOG_HTML: only with LOG_LEVEL=debug, only the HTML a response returns.
+  if (html !== undefined && config.logHtml && log.isDebug) log.debug(`Response HTML for ${redactUrl(url)}:\n${html}`);
+};
+
+const screenshotOf = async (page: Page, step: Step) => (await step(page.screenshot({ fullPage: false }))).toString("base64");
+
 /**
  * Render one request. `persistent` reuses the context's session tab and leaves it on the final page;
  * otherwise the tab is the caller's to discard with its context.
@@ -664,7 +865,7 @@ export async function navigate(context: BrowserContext, req: Navigation, signal:
   const strict = req.strict === true;
   const step: Step = work => abortable(signal, work);
   const page = persistent ? await sessionTab(context, signal) : await openTab(context, signal);
-  let documents: Awaited<ReturnType<typeof trackDocuments>> | undefined;
+  let documents: Documents | undefined;
   const attaching = context.newCDPSession(page);
   let succeeded = false;
   try {
@@ -680,7 +881,7 @@ export async function navigate(context: BrowserContext, req: Navigation, signal:
         (blockedTypes.has(route.request().resourceType()) ? route.abort() : route.continue()).catch(() => {})));
     }
     const open = () => (req.postData === undefined
-      ? load(page, req.url, step)
+      ? load(page, req.url, strict, step)
       : submit(page, req.url, req.postData, strict, step));
     // Upstream's tabs_till_verify applies to GET only; POST ignores it.
     const solveEmbeddedTurnstile = req.tabsTillVerify !== undefined && req.postData === undefined;
@@ -695,12 +896,12 @@ export async function navigate(context: BrowserContext, req: Navigation, signal:
         turnstileToken = await solveTurnstile(page, req.tabsTillVerify!, step, signal);
       }
       if (req.seleniumCookies?.length) {
-        await addSeleniumCookies(cdp, page.url(), req.seleniumCookies, step);
+        await addSeleniumCookies(context, cdp, page.url(), req.seleniumCookies, step);
         await open();
         initialChallenge = undefined; // the reload replaced the document the widget was solved on
       }
     } else {
-      if (req.cookies.length) await step(context.addCookies(req.cookies));
+      if (req.cookies.length) await installCookies(context, cdp, req.url, req.cookies, step);
       await open();
       if (solveEmbeddedTurnstile) {
         initialChallenge = await challengeBeforeSolve(page, documents, step);
@@ -721,45 +922,58 @@ export async function navigate(context: BrowserContext, req: Navigation, signal:
       if (!(await waitForReplacement(page, documents, step, challengedResponse))) break;
       challenge = undefined; // the replacement may itself be a challenge
     }
-    if (!req.returnOnlyCookies && req.waitInSeconds) {
-      await step(page.waitForTimeout(Math.min(req.waitInSeconds * 1000, MAX_DEADLINE_MS)));
-    }
-    // The challenge or the wait may have let the page navigate; report the document it settled on.
-    // Check for an HTTP document first: a stalled blob:/data: page would otherwise hold this wait.
-    const pending = await readBlock(page, documents, step);
-    if (!pending) throw new Error("Chrome returned no document response.");
-    await step(page.waitForLoadState("load"));
-    const url = page.url();
-    const response = await documents.current();
-    if (!response) throw new Error("Chrome returned no document response.");
-    const headers = await step(response.allHeaders());
-    // A cf-mitigated header on the response whose own markers we watched clear is solved.
-    await inspect(page, response, headers, step, !(challengeSolved && challengedResponse === response));
+    const mitigatedHeaderFor = (response: Response) => !(challengeSolved && challengedResponse === response);
+    const wait = () => step(page.waitForTimeout(Math.min(req.waitInSeconds * 1000, MAX_DEADLINE_MS)));
+    const userAgent = agents.get(context) ?? await step(page.evaluate(() => navigator.userAgent));
 
-    const cookies = strict
-      ? (await step(cdp.send("Network.getCookies", { urls: [url] }))).cookies
-        .map(c => seleniumCookie(c as CdpCookie))
-      : (await step(context.cookies(url))).map(cookie => ({
-        ...cookie,
-        // Selenium's field, as upstream FlareSolverr returns it: whole seconds, persistent cookies only.
-        ...(cookie.expires > 0 && { expiry: Math.floor(cookie.expires) }),
-        session: cookie.expires === -1,
-        size: Buffer.byteLength(cookie.name + cookie.value),
-      }));
-    const html = req.returnOnlyCookies
-      ? undefined
-      : await step(strict ? page.evaluate(chromedriverPageSource) : page.content());
-    if (html !== undefined && config.logHtml) log.debug(`Response HTML:\n${html}`);
-    const userAgent = await step(page.evaluate(() => navigator.userAgent));
-    const screenshot = req.returnScreenshot
-      ? (await step(page.screenshot({ fullPage: false }))).toString("base64")
-      : undefined;
+    if (strict) {
+      // Upstream checks the page it navigated to and records driver.current_url, then waits, then reads
+      // the page source, the screenshot and (last) the cookies: a page that navigates during
+      // waitInSeconds reports its first URL with the content and cookies it ends on.
+      const committed = await captureDocument(page, documents, step, signal, false, mitigatedHeaderFor);
+      if (!req.returnOnlyCookies && req.waitInSeconds) await wait();
+      const html = req.returnOnlyCookies
+        ? undefined
+        : await settledRead(page, step, signal, () => page.evaluate(chromedriverPageSource));
+      logHtml(committed.url, html);
+      const screenshot = req.returnScreenshot ? await screenshotOf(page, step) : undefined;
+      const current = page.url();
+      const cookies = /^https?:/.test(current)
+        ? (await step(cdp.send("Network.getCookies", { urls: [current] }))).cookies.map(c => seleniumCookie(c as CdpCookie))
+        : [];
+      succeeded = true;
+      // Upstream's field order. Selenium cannot see the response: status is always 200, headers empty.
+      return {
+        url: committed.url,
+        status: 200,
+        userAgent,
+        turnstile_token: turnstileToken,
+        ...(html !== undefined && { headers: {}, response: html }),
+        ...(screenshot !== undefined && { screenshot }),
+        cookies,
+        ...(challengeSolved && { challengeSolved }),
+      };
+    }
+
+    if (!req.returnOnlyCookies && req.waitInSeconds) await wait();
+    // The challenge or the wait may have let the page navigate; report the document it settled on.
+    const { url, response, headers, content: html } =
+      await captureDocument(page, documents, step, signal, !req.returnOnlyCookies, mitigatedHeaderFor);
+    logHtml(url, html);
+    const screenshot = req.returnScreenshot ? await screenshotOf(page, step) : undefined;
+    // Cookies last, after the HTML and screenshot, so scripts that set them meanwhile are included.
+    const cookies = (await step(context.cookies(url))).map(cookie => ({
+      ...cookie,
+      // Selenium's field, as upstream FlareSolverr returns it: whole seconds, persistent cookies only.
+      ...(cookie.expires > 0 && { expiry: Math.floor(cookie.expires) }),
+      session: cookie.expires === -1,
+      size: Buffer.byteLength(cookie.name + cookie.value),
+    }));
     succeeded = true;
     return {
       url,
-      // Upstream (Selenium) cannot see the response: it always reports 200 and empty headers.
-      status: strict ? 200 : response.status(),
-      ...(html !== undefined && { headers: strict ? {} : headers, response: html }),
+      status: response.status(),
+      ...(html !== undefined && { headers, response: html }),
       cookies,
       userAgent,
       ...(screenshot !== undefined && { screenshot }),
@@ -769,11 +983,11 @@ export async function navigate(context: BrowserContext, req: Navigation, signal:
   } finally {
     documents?.stop();
     if (req.disableMedia && !strict && persistent && !signal.aborted) {
-      await page.unrouteAll({ behavior: "ignoreErrors" }).catch(() => {});
+      await settle(page.unrouteAll({ behavior: "ignoreErrors" }));
     }
     const detach = attaching.then(session => session.detach()).catch(() => {});
-    if (!signal.aborted) await detach;
-    if (!persistent) await page.close().catch(() => {});
+    if (!signal.aborted) await settle(detach);
+    if (!persistent) await settle(page.close());
     else if (!succeeded) await quiesce(context, page, signal.aborted);
   }
 }
@@ -784,6 +998,7 @@ export async function navigate(context: BrowserContext, req: Navigation, signal:
  * that cannot be reset, or whose request was abandoned mid-flight, is closed and reopened next time.
  */
 async function quiesce(context: BrowserContext, page: Page, aborted: boolean) {
+  lastDocuments.delete(page);
   if (page.isClosed()) return void dropTab(context, page);
   if (aborted) return void (await dropTab(context, page));
   try {
@@ -795,9 +1010,17 @@ async function quiesce(context: BrowserContext, page: Page, aborted: boolean) {
 
 /** Close everything this service created, then drop the CDP transport. Chrome keeps running. */
 export async function disconnect() {
-  const b = await connection?.catch(() => undefined);
+  const b = await settleValue(connection);
   connection = undefined;
-  await Promise.all(Array.from(sessions.keys(), destroy));
+  await settle(Promise.all(Array.from(sessions.keys(), destroy)));
   // For connectOverCDP, close() only closes the WebSocket; Karakeep's default context is untouched.
-  await b?.close().catch(() => {});
+  await settle(b?.close());
+}
+
+/** The value of `work` if it resolves within the teardown bound, else undefined. */
+async function settleValue<T>(work: Promise<T> | undefined) {
+  if (!work) return undefined;
+  let value: T | undefined;
+  await settle(work.then(v => { value = v; }));
+  return value;
 }

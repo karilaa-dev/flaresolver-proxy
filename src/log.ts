@@ -18,7 +18,12 @@ export const formatLine = (level: number, args: unknown[], now = new Date()) =>
 type Write = (...args: unknown[]) => void;
 export interface Sinks { log: Write; warn: Write; error: Write }
 
-export function createLogger(level: string, sinks: Sinks = console, now = () => new Date()) {
+/**
+ * Without `sinks`, records go where upstream's console handler sends them: every level to stdout, one
+ * `%(asctime)s %(levelname)-8s %(message)s` line each (upstream's DEBUG format adds a thread id, which
+ * this single-threaded service does not have). Tests pass `sinks` to capture the raw arguments.
+ */
+export function createLogger(level: string, sinks?: Sinks, now = () => new Date()) {
   const threshold = levels[level] ?? levels.info;
   let fd: number | undefined;
   let path: string | undefined;
@@ -31,12 +36,16 @@ export function createLogger(level: string, sinks: Sinks = console, now = () => 
       // Stay up on the console, but say once, and loudly, that the file stopped.
       const failed = path;
       close();
-      sinks.error(`Writing LOG_FILE ${failed} failed (${(error as Error).message}); logging to the console only from now on.`);
+      write(levels.error, [`Writing LOG_FILE ${failed} failed (${(error as Error).message}); logging to the console only from now on.`]);
     }
   };
-  const at = (lvl: number, write: Write) => (...args: unknown[]) => {
+  const write = (lvl: number, args: unknown[]) => {
+    if (!sinks) return void process.stdout.write(formatLine(lvl, args, now()));
+    (lvl >= levels.error ? sinks.error : lvl >= levels.warning ? sinks.warn : sinks.log)(...args);
+  };
+  const at = (lvl: number) => (...args: unknown[]) => {
     if (lvl < threshold) return;
-    write(...args);
+    write(lvl, args);
     toFile(lvl, args);
   };
 
@@ -63,10 +72,10 @@ export function createLogger(level: string, sinks: Sinks = console, now = () => 
   }
 
   return {
-    debug: at(levels.debug, sinks.log),
-    info: at(levels.info, sinks.log),
-    warn: at(levels.warning, sinks.warn),
-    error: at(levels.error, sinks.error),
+    debug: at(levels.debug),
+    info: at(levels.info),
+    warn: at(levels.warning),
+    error: at(levels.error),
     isDebug: threshold <= levels.debug,
     openFile: open,
     closeFile: close,

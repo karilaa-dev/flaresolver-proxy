@@ -3,11 +3,12 @@ import pkg from "../package.json" with { type: "json" };
 
 type Env = Record<string, string | undefined>;
 
+/** A decimal integer setting. Surrounding whitespace is ignored; blank means unset (never 0). */
 function int(env: Env, name: string, fallback: number, min: number) {
-  const raw = env[name];
+  const raw = env[name]?.trim();
   if (raw === undefined || raw === "") return fallback;
-  const value = Number(raw);
-  if (!Number.isInteger(value) || value < min) throw new Error(`${name} must be an integer >= ${min}.`);
+  const value = /^[+-]?\d+$/.test(raw) ? Number(raw) : NaN;
+  if (!Number.isSafeInteger(value) || value < min) throw new Error(`${name} must be an integer >= ${min}.`);
   return value;
 }
 
@@ -161,6 +162,11 @@ export function loadConfig(env: Env = process.env) {
     timezoneId,
     /** TEST_URL: optional startup self-test, one ordinary navigation in an isolated context. */
     testUrl: testUrl(env),
+    /**
+     * IGNORE_CERTIFICATE_ERRORS: opt-in, off by default. Adapter-owned tabs ignore TLS certificate errors
+     * (Playwright's per-tab Security.setIgnoreCertificateErrors); Karakeep's tabs keep verification.
+     */
+    ignoreCertificateErrors: strictFlag(env, "IGNORE_CERTIFICATE_ERRORS"),
     warnings,
   };
 }

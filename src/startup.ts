@@ -2,6 +2,9 @@ import type { BrowserContext } from "playwright-core";
 import { config, type ProxySettings } from "./config";
 import { browserInfo, navigate, temporaryContext } from "./browser";
 import { log } from "./log";
+import { redactText, redactUrl } from "./redact";
+
+export { redactText, redactUrl } from "./redact";
 
 export type SelfTestResult =
   | { ok: true; url: string; status: number; ms: number }
@@ -24,19 +27,6 @@ const ordinaryVisit = (context: Context, url: string, signal: AbortSignal) => na
   url, cookies: [], returnOnlyCookies: true, returnScreenshot: false, disableMedia: false, waitInSeconds: 0,
 }, signal);
 
-/** Drop credentials, query and fragment from a URL before it is logged. */
-export function redactUrl(raw: string) {
-  try {
-    const u = new URL(raw);
-    const auth = u.username || u.password ? "***@" : "";
-    return `${u.protocol}//${auth}${u.host}${u.pathname}${u.search ? "?***" : ""}`;
-  } catch {
-    return "<invalid URL>";
-  }
-}
-/** Redact every URL inside a message (Playwright and CDP errors quote them). */
-export const redactText = (text: string) => text.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s'"<>()]+/gi, redactUrl);
-
 const firstLine = (error: unknown) => redactText((error instanceof Error ? error.message : String(error)).split("\n")[0]);
 
 /**
@@ -54,12 +44,12 @@ export async function selfTest(url: string, options: SelfTestOptions = {}): Prom
   const signal = options.signal ? AbortSignal.any([deadline, options.signal]) : deadline;
   let held: Context | undefined;
   let closing: Promise<unknown> | undefined;
-  const closeContext = () => closing ??= held?.close().catch(() => {});
+  const closeHeld = () => closing ??= held?.close().catch(() => {});
   const aborted = Promise.withResolvers<never>();
   aborted.promise.catch(() => {});
   const onAbort = () => {
     aborted.reject(signal.reason);
-    void closeContext(); // Makes a pending navigation reject promptly.
+    void closeHeld(); // Makes a pending navigation reject promptly.
   };
   signal.addEventListener("abort", onAbort, { once: true });
   const run = async () => {
@@ -71,7 +61,7 @@ export async function selfTest(url: string, options: SelfTestOptions = {}): Prom
       return { ok: true as const, url: result.url, status: result.status, ms: Date.now() - started };
     } finally {
       // Also runs when the context arrives after the deadline already fired.
-      await closeContext();
+      await closeHeld();
     }
   };
   try {
