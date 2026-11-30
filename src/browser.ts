@@ -941,6 +941,9 @@ export async function navigate(context: BrowserContext, req: Navigation, signal:
       const cookies = /^https?:/.test(current)
         ? (await step(cdp.send("Network.getCookies", { urls: [current] }))).cookies.map(c => seleniumCookie(c as CdpCookie))
         : [];
+      // The session's next fragment navigation keeps the final document's loader. Cache it even
+      // though the strict response reports the URL from before the wait.
+      if (persistent) await documents.current();
       succeeded = true;
       // Upstream's field order. Selenium cannot see the response: status is always 200, headers empty.
       return {

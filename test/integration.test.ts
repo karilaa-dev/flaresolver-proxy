@@ -1226,10 +1226,22 @@ describe.skipIf(!enabled)("integration", () => {
     }));
 
     test("strict: waitInSeconds reports the URL before the wait with the HTML and cookies after it", () => strictly(async () => {
-      const { body } = await v1({ cmd: "request.get", url: `${base}/delayed`, waitInSeconds: 1 });
-      expect(body.solution.url).toBe(`${base}/delayed`);
-      expect(body.solution.response).toContain("after-wait");
-      expect(body.solution.cookies.map((c: any) => c.name)).toEqual(["delayed"]);
+      const session = `wait-redirect-${crypto.randomUUID()}`;
+      try {
+        hits.length = 0;
+        const { body } = await v1({ cmd: "request.get", session, url: `${base}/delayed`, waitInSeconds: 1 });
+        expect(body.solution.url).toBe(`${base}/delayed`);
+        expect(body.solution.response).toContain("after-wait");
+        expect(body.solution.cookies.map((c: any) => c.name)).toEqual(["delayed"]);
+
+        const fragment = await v1({ cmd: "request.get", session, url: `${base}/after#part` });
+        expect(fragment.http).toBe(200);
+        expect(fragment.body.solution.url).toBe(`${base}/after#part`);
+        expect(fragment.body.solution.response).toContain("after-wait");
+        expect(hitsFor("/after")).toHaveLength(1);
+      } finally {
+        await v1({ cmd: "sessions.destroy", session });
+      }
       // Default mode reports the document the page ended on.
       config.strictCompat = false;
       const plain = await v1({ cmd: "request.get", url: `${base}/delayed`, waitInSeconds: 1 });
